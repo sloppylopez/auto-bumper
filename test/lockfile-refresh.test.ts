@@ -9,12 +9,28 @@ function tempDir(): string {
 }
 
 describe("lockfile refresh commands", () => {
-  it("refreshes package-lock with npm and ignores a second JS lock", () => {
+  it("refreshes every JS lock that is present", () => {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, "package-lock.json"), "{}");
-    fs.writeFileSync(path.join(dir, "yarn.lock"), "");
+    fs.writeFileSync(path.join(dir, "bun.lock"), "");
     const labels = lockRefreshCommands(dir).map(c => c.label);
-    expect(labels).toEqual(["npm install --package-lock-only"]);
+    expect(labels).toEqual([
+      "npm install --package-lock-only",
+      "bun install --lockfile-only --ignore-scripts",
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("uses Windows .cmd shims for bun, poetry, and uv", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "bun.lock"), "");
+    fs.writeFileSync(path.join(dir, "poetry.lock"), "");
+    fs.writeFileSync(path.join(dir, "uv.lock"), "");
+    const byLabel = new Map(lockRefreshCommands(dir).map(c => [c.label, c.bin]));
+    const suffix = process.platform === "win32" ? ".cmd" : "";
+    expect(byLabel.get("bun install --lockfile-only --ignore-scripts")).toBe(`bun${suffix}`);
+    expect(byLabel.get("poetry lock --no-update")).toBe(`poetry${suffix}`);
+    expect(byLabel.get("uv lock")).toBe(`uv${suffix}`);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

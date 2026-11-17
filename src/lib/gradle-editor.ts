@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { findVersionCatalog } from "./gradle-catalog.ts";
+import { alignFamilyBumps, familyOf } from "./fixer.ts";
 import { compareMavenVersion } from "./matcher.ts";
 import {
   isJackson3AnnotationsCoord,
@@ -1637,10 +1638,33 @@ export function crossesMinorBoundary(from: string, to: string): boolean {
   return tMaj !== fMaj || tMin !== fMin;
 }
 
-/** True when two Maven groups are identical or one is a dotted prefix of the other. */
-export function sameGroupFamily(a: string, b: string): boolean {
+/** True when two Maven groups share a release line (equal, or either is a dotted child of the other). */
+export function groupsShareReleaseLine(a: string, b: string): boolean {
   if (a === b) return true;
   return a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+}
+
+/**
+ * Groups that share a dotted prefix, except Spring Framework vs Spring Boot.
+ * Quarkus artifacts (`io.quarkus`) belong with `io.quarkus.platform`. `org.springframework`
+ * does not belong with `org.springframework.boot` — those lines are versioned apart.
+ */
+export function sameGroupFamily(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!a.startsWith(`${b}.`) && !b.startsWith(`${a}.`)) return false;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  if (shorter === "org.springframework" && longer.startsWith("org.springframework.")) return false;
+  return true;
+}
+
+/** A Spring Boot platform rewrite chosen from published BOMs. Null means the lookup found no cover. */
+export interface BootPlatformBump {
+  group: string;
+  artifact: string;
+  fromVersion: string;
+  toVersion: string;
+  coveredPackages: readonly string[];
 }
 
 
@@ -1848,6 +1872,57 @@ function applyCatalogBumps(buildFile: string, bumps: BumpRequest[]): string[] {
  * each aligned member: false = skip that member (e.g. its target is unpublished in the project's
  * repositories), true/null = allow.
  */
+/** Rewrite the Spring Boot platform and/or plugin. Drops bumps the new BOM covers. */
+function applyBootCover(
+  filePath: string,
+  bumps: BumpRequest[],
+  bootBump: BootPlatformBump | null | undefined,
+  appliedTargets: Record<string, string>,
+  result: ApplyResult,
+): BumpRequest[] {
+  if (!bootBump) {
+    if (bootBump === null && projectUsesSpringBoot(filePath)) warnBootNotBumped(bumps, result);
+    return bumps;
+  }
+  const platform = detectGradlePlatform(filePath);
+  let wrote = false;
+  if (
+    platform
+    && platform.group === bootBump.group
+    && platform.artifact === bootBump.artifact
+    && platform.version === bootBump.fromVersion
+  ) {
+    wrote = bumpGradlePlatform(platform, filePath, bootBump.toVersion) || wrote;
+  }
+  const plugin = detectSpringBootPlugin(filePath);
+  if (plugin && plugin.version === bootBump.fromVersion) {
+    wrote = bumpSpringBootPlugin(filePath, plugin, bootBump.toVersion) || wrote;
+  }
+  if (!wrote) {
+    result.warnings.push(`could not rewrite Spring Boot ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion}`);
+    return bumps;
+  }
+  const covered = new Set(bootBump.coveredPackages);
+  for (const name of covered) {
+    result.direct.push(`${name}: via ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion}`);
+    appliedTargets[name] = bootBump.toVersion;
+  }
+  result.warnings.push(`Bumped ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion} — ${covered.size} managed fix(es) move with the platform.`);
+  return bumps.filter(b => !covered.has(b.packageName));
+}
+
+function projectUsesSpringBoot(filePath: string): boolean {
+  const platform = detectGradlePlatform(filePath);
+  if (platform?.group === "org.springframework.boot") return true;
+  return detectSpringBootPlugin(filePath) !== null;
+}
+
+function warnBootNotBumped(bumps: readonly BumpRequest[], result: ApplyResult): void {
+  const pending = bumps.filter(b => familyOf(b.packageName)?.name === "spring-framework" && !b.isDowngrade);
+  if (pending.length === 0) return;
+  result.warnings.push(`Spring Boot platform was not bumped — forcing ${pending.map(b => b.packageName).join(", ")} above the BOM`);
+}
+
 export function applyBumps(
   filePath: string,
   bumps: BumpRequest[],
@@ -1856,15 +1931,19 @@ export function applyBumps(
   protectedPins?: ReadonlySet<string>,
   classpathPackages?: readonly { name: string; version: string }[],
   alignedMemberOk?: (packageName: string, version: string) => boolean | null,
+  bootBump?: BootPlatformBump | null,
 ): ApplyResult {
   const result: ApplyResult = { direct: [], constrained: [], excluded: [], forced: [], warnings: [] };
 
   const kotlin = filePath.endsWith(".kts");
   let content = fs.readFileSync(filePath, "utf-8");
   // Cleanup-only runs (no bumps/excludes) proceed when the BOM map marks existing pins stale.
-  if (bumps.length === 0 && excludes.length === 0 && !hasCleanupWork(content, bomManaged, protectedPins)) return result;
-  const catalogDirect = applyCatalogBumps(filePath, bumps);
-  let remainingBumps = bumps.filter(b => !catalogDirect.includes(b.packageName));
+  if (bumps.length === 0 && excludes.length === 0 && !bootBump && !hasCleanupWork(content, bomManaged, protectedPins)) return result;
+  const appliedTargets: Record<string, string> = {};
+  const coveredBumps = applyBootCover(filePath, bumps, bootBump, appliedTargets, result);
+  content = fs.readFileSync(filePath, "utf-8");
+  const catalogDirect = applyCatalogBumps(filePath, coveredBumps);
+  let remainingBumps = coveredBumps.filter(b => !catalogDirect.includes(b.packageName));
 
   // BOM policy: a fix crossing the minor/major line of a BOM-managed artifact family is only safe
   // to force-pin when no sibling shares the installed version's release line — otherwise it
@@ -1874,13 +1953,21 @@ export function applyBumps(
   const enforced = hasEnforcedPlatform(content);
   const springDm = hasSpringDependencyManagement(content);
   const platform = detectGradlePlatform(filePath);
-  const appliedTargets: Record<string, string> = {};
   if (platform) {
     remainingBumps = routePlatformBumps(platform, filePath, content, remainingBumps, result, appliedTargets);
   }
   remainingBumps = routeSpringBootPluginBumps(filePath, remainingBumps, result, appliedTargets);
   // Platform and plugin rewrites land on disk. Re-read so the final write does not put the old text back.
   content = fs.readFileSync(filePath, "utf-8");
+  if (classpathPackages && classpathPackages.length > 0) {
+    const aligned = alignFamilyBumps(
+      remainingBumps,
+      classpathPackages.map(p => ({ packageName: p.name, installedVersion: p.version })),
+      alignedMemberOk,
+    );
+    remainingBumps = aligned.bumps;
+    result.warnings.push(...aligned.warnings);
+  }
   if (enforced) {
     remainingBumps = skipCrossMinorBomBumps(content, remainingBumps, result, platform, bomManaged, classpathPackages ?? null, alignedMemberOk);
   }
@@ -2225,7 +2312,7 @@ function findLineSiblings(
   const [maj, min] = versionLine(installedVersion);
   return classpathPackages.filter(p =>
     p.name !== packageName
-    && sameGroupFamily(p.name.split(":")[0] ?? "", group)
+    && groupsShareReleaseLine(p.name.split(":")[0] ?? "", group)
     && versionLine(p.version).join(".") === `${maj}.${min}`);
 }
 
@@ -2246,7 +2333,7 @@ function expandAlignedFamily(
   const maxTarget = familyMaxTarget(bumps, group, b.targetVersion);
   const added: BumpRequest[] = [];
   for (const p of classpathPackages) {
-    if (p.name === b.packageName || !sameGroupFamily(p.name.split(":")[0] ?? "", group)) continue;
+    if (p.name === b.packageName || !groupsShareReleaseLine(p.name.split(":")[0] ?? "", group)) continue;
     if (compareMavenVersion(p.version, maxTarget) >= 0) continue;
     if (alignedMemberOk?.(p.name, maxTarget) === false) {
       result.warnings.push(
@@ -2298,6 +2385,11 @@ function skipCrossMinorBomBumps(
       kept.push(b);
       continue;
     }
+    // Co-versioned families were already pulled to one version, including direct declarations.
+    if (classpathPackages && familyOf(b.packageName)) {
+      kept.push(b);
+      continue;
+    }
     const group = b.packageName.split(":")[0] ?? "";
     const lineSiblings = findLineSiblings(group, b.packageName, b.installedVersion, classpathPackages);
     const hasSibling = lineSiblings === null
@@ -2323,7 +2415,7 @@ function skipCrossMinorBomBumps(
 function familyMaxTarget(bumps: BumpRequest[], group: string, floor: string): string {
   let max = floor;
   for (const b of bumps) {
-    if (b.isDowngrade || !sameGroupFamily(b.packageName.split(":")[0] ?? "", group)) continue;
+    if (b.isDowngrade || !groupsShareReleaseLine(b.packageName.split(":")[0] ?? "", group)) continue;
     if (compareMavenVersion(b.targetVersion, max) > 0) max = b.targetVersion;
   }
   return max;
@@ -2349,7 +2441,7 @@ export function predictAlignedChecks(
     if (group === "") continue;
     const maxTarget = familyMaxTarget(bumps, group, b.targetVersion);
     for (const p of classpathPackages) {
-      if (p.name === b.packageName || !sameGroupFamily(p.name.split(":")[0] ?? "", group)) continue;
+      if (p.name === b.packageName || !groupsShareReleaseLine(p.name.split(":")[0] ?? "", group)) continue;
       if (compareMavenVersion(p.version, maxTarget) >= 0) continue;
       const key = `${p.name.toLowerCase()}@${maxTarget.toLowerCase()}`;
       out.set(key, { name: p.name, version: maxTarget });
@@ -2369,7 +2461,7 @@ function hasLineSibling(pkg: string, installedVersion: string, bomManaged: Reado
   const [maj, min] = versionLine(installedVersion);
   for (const [other, v] of bomManaged) {
     if (other === pkg) continue;
-    if (!sameGroupFamily(other.split(":")[0] ?? "", group)) continue;
+    if (!groupsShareReleaseLine(other.split(":")[0] ?? "", group)) continue;
     const [oMaj, oMin] = versionLine(v);
     if (oMaj === maj && oMin === min) return true;
   }

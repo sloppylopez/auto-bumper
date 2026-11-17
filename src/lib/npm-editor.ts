@@ -17,6 +17,10 @@ export interface BumpRequest {
   because: string[];
   /** Ecosystem of the bump; present on --latest bumps that carry no advisory finding. */
   ecosystem?: string;
+  /** True when the target is strictly below the installed version. */
+  isDowngrade?: boolean;
+  /** Installed version reported by the scan, when known. */
+  installedVersion?: string;
 }
 
 export interface RenameRequest {
@@ -80,13 +84,13 @@ export function applyBumps(packageJsonPath: string, bumps: BumpRequest[], _exclu
   let dirty = false;
 
   for (const bump of bumps) {
-    const result = processSingleBump(pkg, bump.packageName, bump.targetVersion, style);
+    const result = processSingleBump(pkg, bump.packageName, bump.targetVersion, style, packageJsonPath);
     if (result.warning) warnings.push(result.warning);
     if (!result.changed || !result.change) {
       missed.push(bump.packageName);
     } else {
       bumped.push(result.change);
-      dirty = true;
+      if (!result.external) dirty = true;
     }
   }
 
@@ -102,9 +106,9 @@ interface PackageJsonShape {
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
-  overrides?: Record<string, string>;
-  resolutions?: Record<string, string>;
-  pnpm?: { overrides?: Record<string, string> };
+  overrides?: Record<string, unknown>;
+  resolutions?: Record<string, unknown>;
+  pnpm?: { overrides?: Record<string, unknown> };
 }
 
 type OverrideStyle = "npm" | "yarn" | "pnpm";
@@ -144,6 +148,118 @@ function writeTransitiveOverride(
   return { changed: true, label: "override" };
 }
 
+/** Raise every string pin of `name` to the exact target. Nested override objects keep their other keys. */
+function raiseOverridePins(pkg: PackageJsonShape, name: string, target: string): boolean {
+  let changed = false;
+  const touch = (node: unknown): void => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return;
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === name) {
+        if (typeof value === "string") {
+          if (value !== target) {
+            (node as Record<string, unknown>)[key] = target;
+            changed = true;
+          }
+        } else if (value && typeof value === "object" && !Array.isArray(value)) {
+          const obj = value as Record<string, unknown>;
+          if (obj["."] !== target) {
+            obj["."] = target;
+            changed = true;
+          }
+        }
+      } else if (value && typeof value === "object") {
+        touch(value);
+      }
+    }
+  };
+  if (pkg.overrides) touch(pkg.overrides);
+  if (pkg.resolutions) touch(pkg.resolutions);
+  if (pkg.pnpm?.overrides) touch(pkg.pnpm.overrides);
+  return changed;
+}
+
+function versionParts(version: string): number[] | null {
+  const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+}
+
+function compareParts(a: number[], b: number[]): number {
+  for (let i = 0; i < 3; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** True when an npm range already allows `target` (caret, tilde, and comparator forms). */
+function rangeAdmits(spec: string, target: string): boolean {
+  return spec.split("||").some(part => oneRangeAdmits(part.trim(), target));
+}
+
+function oneRangeAdmits(spec: string, target: string): boolean {
+  const alias = parseNpmAlias(spec);
+  const body = (alias ? alias.version : spec).trim();
+  if (body === "*" || body === "x" || body === "latest" || body === "") return true;
+  const op = semverOperator(body);
+  const floor = versionParts(body.slice(op.length));
+  const want = versionParts(target);
+  if (!floor || !want) return false;
+  const cmp = compareParts(want, floor);
+  if (op === "" || op === "=") return cmp === 0;
+  if (op === ">") return cmp > 0;
+  if (op === ">=") return cmp >= 0;
+  if (op === "<") return cmp < 0;
+  if (op === "<=") return cmp <= 0;
+  if (op === "~" || op === "~=") return cmp >= 0 && want[0] === floor[0] && want[1] === floor[1];
+  if (op === "^") {
+    if (cmp < 0) return false;
+    if (floor[0] > 0) return want[0] === floor[0];
+    if (floor[1] > 0) return want[0] === 0 && want[1] === floor[1];
+    return want[0] === 0 && want[1] === 0 && want[2] === floor[2];
+  }
+  return false;
+}
+
+/** Edit `catalog` / `catalogs.<name>` in pnpm-workspace.yaml. Keeps the existing operator. */
+export function bumpPnpmCatalog(filePath: string, packageName: string, catalogName: string | null, target: string): boolean {
+  if (!fs.existsSync(filePath)) return false;
+  const original = fs.readFileSync(filePath, "utf-8");
+  const lines = original.split(/\n/);
+  let section: "none" | "catalog" | "catalogs" = "none";
+  let nested: string | null = null;
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (/^\S/.test(line)) {
+      const top = /^([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+      section = top?.[1] === "catalog" ? "catalog" : top?.[1] === "catalogs" ? "catalogs" : "none";
+      nested = null;
+      continue;
+    }
+    if (section === "catalogs") {
+      const sub = /^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$/.exec(line);
+      if (sub) {
+        nested = sub[1];
+        continue;
+      }
+    }
+    const inDefault = section === "catalog" && catalogName === null;
+    const inNamed = section === "catalogs" && catalogName !== null && nested === catalogName;
+    if (!inDefault && !inNamed) continue;
+    const pin = /^(\s+)(['"]?)([^'":\s]+)\2:\s*(['"]?)([^"'#]+?)\4\s*(?:#.*)?$/.exec(line);
+    if (!pin || pin[3] !== packageName) continue;
+    const next = `${inclusiveFloorOperator(semverOperator(pin[5]))}${target}`;
+    if (pin[5] === next) continue;
+    lines[i] = `${pin[1]}${pin[2]}${packageName}${pin[2]}: ${pin[4]}${next}${pin[4]}`;
+    changed = true;
+  }
+  if (!changed) return false;
+  const text = lines.join("\n");
+  fs.writeFileSync(filePath, original.endsWith("\n") && !text.endsWith("\n") ? `${text}\n` : text);
+  return true;
+}
+
 const DEP_SECTIONS: DepSection[] = [
   "dependencies",
   "devDependencies",
@@ -157,7 +273,8 @@ function processSingleBump(
   name: string,
   target: string,
   style: OverrideStyle,
-): { changed: boolean; change?: string; warning?: string } {
+  packageJsonPath: string,
+): { changed: boolean; change?: string; warning?: string; external?: boolean } {
   const section = findDependencySection(pkg, name);
   if (!section) {
     const written = writeTransitiveOverride(pkg, name, target, style);
@@ -166,14 +283,48 @@ function processSingleBump(
   }
 
   const currentVer = getDependencyVersion(pkg, section, name);
-  if (/^(workspace:|file:|link:|portal:|catalog:)/.test(currentVer)) {
+  if (/^(workspace:|file:|link:|portal:)/.test(currentVer)) {
     return { changed: false, warning: `${name}: left ${currentVer} unchanged` };
   }
-  const newVer = computeNewVersion(currentVer, target);
-  if (newVer === currentVer) return { changed: false };
-  setDependencyVersion(pkg, section, name, newVer);
+  if (currentVer.startsWith("catalog:")) {
+    const rest = currentVer.slice("catalog:".length);
+    const catalogName = rest.length > 0 ? rest : null;
+    const yaml = path.join(path.dirname(packageJsonPath), "pnpm-workspace.yaml");
+    if (!fs.existsSync(yaml)) {
+      return { changed: false, warning: `${name}: catalog spec ${currentVer} but pnpm-workspace.yaml is missing` };
+    }
+    if (!bumpPnpmCatalog(yaml, name, catalogName, target)) {
+      return { changed: false, warning: `${name}: catalog entry was not updated` };
+    }
+    return { changed: true, external: true, change: `${name}: catalog -> ${target}` };
+  }
 
-  return { changed: true, change: `${name}: ${currentVer} -> ${newVer}` };
+  if (section === "peerDependencies") {
+    let changed = false;
+    let change = "";
+    if (!rangeAdmits(currentVer, target)) {
+      const newVer = computeNewVersion(currentVer, target);
+      if (newVer !== currentVer) {
+        setDependencyVersion(pkg, section, name, newVer);
+        changed = true;
+        change = `${name}: ${currentVer} -> ${newVer}`;
+      }
+    }
+    const pinned = writeTransitiveOverride(pkg, name, target, style);
+    if (pinned.changed) {
+      changed = true;
+      change = change || `${name}: ${pinned.label} -> ${target}`;
+    }
+    if (!changed) return { changed: false };
+    return { changed: true, change };
+  }
+
+  const newVer = computeNewVersion(currentVer, target);
+  const raised = raiseOverridePins(pkg, name, target);
+  if (newVer === currentVer && !raised) return { changed: false };
+  if (newVer !== currentVer) setDependencyVersion(pkg, section, name, newVer);
+  const change = newVer !== currentVer ? `${name}: ${currentVer} -> ${newVer}` : `${name}: override -> ${target}`;
+  return { changed: true, change };
 }
 
 /** Find which dependency section contains a package */

@@ -282,7 +282,7 @@ describe("platform policy", () => {
         expect(result.forced).not.toContain("org.springframework:spring-web");
         const content = readGradle(filePath);
         expect(content).not.toContain("org.springframework:spring-web");
-        expect(result.warnings.some(w => w.includes("bump the platform/BOM manually"))).toBe(true);
+        expect(result.warnings.some(w => w.includes("bump via the BOM/platform"))).toBe(true);
       },
     );
   });
@@ -1326,13 +1326,63 @@ describe("applyBumps Spring dependency management", () => {
         because: ["GHSA-test"],
         installedVersion: "2.25.5",
       }], [], null, undefined, classpath, name => (name === "org.apache.logging.log4j:log4j-to-slf4j" ? false : true));
-      // The anchor is pinned; the unpublished member stays at its current version.
-      expect(result.constrained).toContain("org.apache.logging.log4j:log4j-api");
+      // An unpublished sibling blocks the whole co-versioned move.
+      expect(result.constrained).not.toContain("org.apache.logging.log4j:log4j-api");
       expect(result.constrained).not.toContain("org.apache.logging.log4j:log4j-to-slf4j");
       const content = readGradle(filePath);
-      expect(content).toContain("org.apache.logging.log4j:log4j-api:2.26.1");
+      expect(content).not.toContain("log4j-api:2.26.1");
       expect(content).not.toContain("log4j-to-slf4j");
-      expect(result.warnings.some(w => w.includes("log4j-to-slf4j") && w.includes("not published"))).toBe(true);
+      expect(result.warnings.some(w => w.includes("blocked") && w.includes("log4j-to-slf4j"))).toBe(true);
+    });
+  });
+
+  it("bumps the Spring Boot platform instead of pinning spring-web", () => {
+    withTempGradle(
+      'dependencies {\n    implementation platform("org.springframework.boot:spring-boot-dependencies:3.2.5")\n}',
+      filePath => {
+        const result = applyBumps(filePath, [{
+          packageName: "org.springframework:spring-web",
+          targetVersion: "6.2.0",
+          because: ["GHSA-test"],
+          installedVersion: "6.1.5",
+        }], [], null, undefined, undefined, undefined, {
+          group: "org.springframework.boot",
+          artifact: "spring-boot-dependencies",
+          fromVersion: "3.2.5",
+          toVersion: "3.2.6",
+          coveredPackages: ["org.springframework:spring-web"],
+        });
+        const content = readGradle(filePath);
+        expect(content).toContain("spring-boot-dependencies:3.2.6");
+        expect(content).not.toContain("spring-web");
+        expect(result.constrained).not.toContain("org.springframework:spring-web");
+        expect(result.warnings.some(w => w.includes("3.2.5 → 3.2.6"))).toBe(true);
+      },
+    );
+  });
+
+  it("aligns a direct Jetty declaration with its classpath sibling", () => {
+    const build = [
+      "dependencies {",
+      "    implementation \"org.eclipse.jetty:jetty-server:12.0.1\"",
+      "    implementation \"org.eclipse.jetty:jetty-http:12.0.1\"",
+      "}",
+    ].join("\n");
+    const classpath = [
+      { name: "org.eclipse.jetty:jetty-server", version: "12.0.1" },
+      { name: "org.eclipse.jetty:jetty-http", version: "12.0.1" },
+    ];
+    withTempGradle(build, filePath => {
+      const result = applyBumps(filePath, [{
+        packageName: "org.eclipse.jetty:jetty-server",
+        targetVersion: "12.0.8",
+        because: ["GHSA-test"],
+        installedVersion: "12.0.1",
+      }], [], null, undefined, classpath);
+      const content = readGradle(filePath);
+      expect(content).toContain("org.eclipse.jetty:jetty-server:12.0.8");
+      expect(content).toContain("org.eclipse.jetty:jetty-http:12.0.8");
+      expect(result.warnings.some(w => w.includes("aligned the whole family"))).toBe(true);
     });
   });
 

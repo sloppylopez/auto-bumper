@@ -12,8 +12,9 @@ import {
   POM_MARKER_END,
   POM_MARKERS,
 } from "./brand.ts";
+import { alignFamilyBumps, familyOf } from "./fixer.ts";
 import { compareMavenVersion } from "./matcher.ts";
-import type { ApplyResult, BumpRequest, ExcludeRequest, RenameRequest } from "./gradle-editor.ts";
+import type { ApplyResult, BootPlatformBump, BumpRequest, ExcludeRequest, RenameRequest } from "./gradle-editor.ts";
 
 export type { ApplyResult, BumpRequest, ExcludeRequest, RenameRequest };
 
@@ -698,15 +699,101 @@ function applyOneExclusion(
   return next;
 }
 
+/** Spring Boot parent or imported BOM declared in this pom. Literal or property-backed version. */
+export function detectMavenBootPlatform(content: string): { group: string; artifact: string; version: string } | null {
+  const blocks: string[] = [];
+  const parent = /<parent>([\s\S]*?)<\/parent>/.exec(content);
+  if (parent) blocks.push(parent[1]);
+  for (const dep of content.match(/<dependency>[\s\S]*?<\/dependency>/g) ?? []) {
+    if (/<scope>\s*import\s*<\/scope>/.test(dep)) blocks.push(dep);
+  }
+  for (const block of blocks) {
+    const group = /<groupId>\s*([^<]+?)\s*<\/groupId>/.exec(block)?.[1];
+    const artifact = /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(block)?.[1];
+    const raw = /<version>\s*([^<]+?)\s*<\/version>/.exec(block)?.[1];
+    if (group !== "org.springframework.boot") continue;
+    if (artifact !== "spring-boot-starter-parent" && artifact !== "spring-boot-dependencies") continue;
+    if (!raw) continue;
+    const prop = /^\$\{([^}]+)\}$/.exec(raw.trim());
+    const version = prop ? new RegExp(`<${prop[1]}>([^<]+)</${prop[1]}>`).exec(content)?.[1]?.trim() : raw.trim();
+    if (!version || version.includes("${")) continue;
+    return { group, artifact, version };
+  }
+  return null;
+}
+
+function rewriteMavenPlatform(content: string, boot: BootPlatformBump): { content: string; wrote: boolean } {
+  let wrote = false;
+  const rewriteBlock = (block: string): string => {
+    const group = /<groupId>\s*([^<]+?)\s*<\/groupId>/.exec(block)?.[1];
+    const artifact = /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(block)?.[1];
+    if (group !== boot.group || artifact !== boot.artifact) return block;
+    const ver = /<version>\s*([^<]+?)\s*<\/version>/.exec(block);
+    if (!ver) return block;
+    const raw = ver[1].trim();
+    if (raw === boot.fromVersion) {
+      wrote = true;
+      return block.replace(ver[0], `<version>${boot.toVersion}</version>`);
+    }
+    const prop = /^\$\{([^}]+)\}$/.exec(raw);
+    if (!prop) return block;
+    const propRe = new RegExp(`(<${escapeRegex(prop[1])}>)\\s*${escapeRegex(boot.fromVersion)}\\s*(</${escapeRegex(prop[1])}>)`);
+    if (!propRe.test(content)) return block;
+    content = content.replace(propRe, `$1${boot.toVersion}$2`);
+    wrote = true;
+    return block;
+  };
+  const parent = /<parent>[\s\S]*?<\/parent>/.exec(content);
+  if (parent) content = content.replace(parent[0], rewriteBlock(parent[0]));
+  content = content.replace(/<dependency>[\s\S]*?<\/dependency>/g, block => {
+    if (!/<scope>\s*import\s*<\/scope>/.test(block)) return block;
+    return rewriteBlock(block);
+  });
+  return { content, wrote };
+}
+
 export function applyBumps(
   filePath: string,
   bumps: BumpRequest[],
   excludes: ExcludeRequest[] = [],
+  classpathPackages?: readonly { name: string; version: string }[] | null,
+  alignedMemberOk?: (packageName: string, version: string) => boolean | null,
+  bootBump?: BootPlatformBump | null,
 ): ApplyResult {
   const result: ApplyResult = { direct: [], constrained: [], excluded: [], forced: [], warnings: [] };
-  if (bumps.length === 0 && excludes.length === 0) return result;
+  if (bumps.length === 0 && excludes.length === 0 && !bootBump) return result;
 
   let content = fs.readFileSync(filePath, "utf-8");
+  let working = bumps;
+  if (bootBump) {
+    const rewritten = rewriteMavenPlatform(content, bootBump);
+    if (rewritten.wrote) {
+      content = rewritten.content;
+      const covered = new Set(bootBump.coveredPackages);
+      for (const name of covered) {
+        result.direct.push(`${name}: via ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion}`);
+      }
+      result.warnings.push(`Bumped ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion} — ${covered.size} managed fix(es) move with the platform.`);
+      working = working.filter(b => !covered.has(b.packageName));
+    } else {
+      result.warnings.push(`could not rewrite Spring Boot ${bootBump.group}:${bootBump.artifact} ${bootBump.fromVersion} → ${bootBump.toVersion}`);
+    }
+  } else if (bootBump === null && detectMavenBootPlatform(content)) {
+    const pending = working.filter(b => familyOf(b.packageName)?.name === "spring-framework" && !b.isDowngrade);
+    if (pending.length > 0) {
+      result.warnings.push(`Spring Boot platform was not bumped — forcing ${pending.map(b => b.packageName).join(", ")} above the BOM`);
+    }
+  }
+  if (classpathPackages && classpathPackages.length > 0) {
+    const aligned = alignFamilyBumps(
+      working,
+      classpathPackages.map(p => ({ packageName: p.name, installedVersion: p.version })),
+      alignedMemberOk,
+    );
+    working = aligned.bumps;
+    result.warnings.push(...aligned.warnings);
+  }
+  bumps = working;
   content = applyMavenExclusions(content, excludes, result);
   const pins: BumpRequest[] = [];
   const blocks = findDepBlocks(content);

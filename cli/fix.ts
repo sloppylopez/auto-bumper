@@ -20,12 +20,14 @@ import { companionExclusions } from "../src/lib/fix-bundles.ts";
 import { selectUnresolvableRollbacks } from "../src/lib/unresolvable.ts";
 import { buildVariantCandidates, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
 import { computeProtectedPins, fetchBomManagedVersions } from "../src/lib/bom-managed.ts";
+import { chooseCoveringPlatformVersion } from "../src/lib/platform-cover.ts";
 import { compareMavenVersion, isVersionAffected, isVersionAffectedByAdvisories, matchVulnerabilities } from "../src/lib/matcher.ts";
 import {
   applyBumps as applyGradleBumps,
   applyRenames as applyGradleRenames,
   backupBuildGradle,
   detectGradlePlatform,
+  detectSpringBootPlugin,
   discardBackup as discardGradleBackup,
   findShadowedManagedPins,
   findStaleManagedPins,
@@ -36,10 +38,11 @@ import {
   restoreBuildGradle,
   restoreDeclaredVersion as restoreGradleDeclaredVersion,
 } from "../src/lib/gradle-editor.ts";
-import type { GradlePlatform, RenameRequest, ShadowedManagedPin, StaleManagedPin } from "../src/lib/gradle-editor.ts";
+import type { BootPlatformBump, GradlePlatform, RenameRequest, ShadowedManagedPin, StaleManagedPin } from "../src/lib/gradle-editor.ts";
 import {
   applyBumps as applyMavenBumps,
   applyRenames as applyMavenRenames,
+  detectMavenBootPlatform,
   backupPomXml,
   discardBackup as discardMavenBackup,
   removeManagedPin as removeMavenManagedPin,
@@ -800,9 +803,9 @@ function discardManifestBackup(project: ProjectInfo): void {
   }
 }
 
-function applyManifestBumps(project: ProjectInfo, bumps: BumpRequest[], excludes: { packageName: string; attachTo?: string[] }[], bomManaged: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, classpathPackages?: PackageRef[], alignedMemberOk?: (packageName: string, version: string) => boolean | null): BumpApplyResult {
-  if (project.kind === "maven") return normalizeBumpApplyResult(applyMavenBumps(project.manifestPath, bumps, excludes));
-  if (project.kind === "gradle") return normalizeBumpApplyResult(applyGradleBumps(project.manifestPath, bumps, excludes, bomManaged, protectedPins, classpathPackages, alignedMemberOk));
+function applyManifestBumps(project: ProjectInfo, bumps: BumpRequest[], excludes: { packageName: string; attachTo?: string[] }[], bomManaged: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, classpathPackages?: PackageRef[], alignedMemberOk?: (packageName: string, version: string) => boolean | null, bootBump?: BootPlatformBump | null): BumpApplyResult {
+  if (project.kind === "maven") return normalizeBumpApplyResult(applyMavenBumps(project.manifestPath, bumps, excludes, classpathPackages, alignedMemberOk, bootBump));
+  if (project.kind === "gradle") return normalizeBumpApplyResult(applyGradleBumps(project.manifestPath, bumps, excludes, bomManaged, protectedPins, classpathPackages, alignedMemberOk, bootBump));
   if (project.kind === "npm") return normalizeBumpApplyResult(applyNpmBumps(project.manifestPath, bumps, excludes));
   if (project.kind === "crates.io") return normalizeBumpApplyResult(applyCargoBumps(project.manifestPath, bumps, excludes));
   if (project.manifestPath.endsWith("pyproject.toml")) return normalizeBumpApplyResult(applyToPyprojectToml(project.manifestPath, bumps, excludes));
@@ -1378,6 +1381,10 @@ function reportCleanExit(ctx: FixLoopContext): never {
   if (ctx.unverifiedDowngrades > 0) logTone(`Unverified downgrades: ${ctx.unverifiedDowngrades} — compile check skipped because this environment cannot build the project; re-run with the project's JDK to verify.`, "33");
   for (const p of ctx.projects) discardManifestBackup(p);
   discardSourceMigrationBackups(ctx.allSourceChanged);
+  if (ctx.lockUnsynced && ctx.allApplied.length > 0) {
+    console.error("Lockfile was not updated after apply. The lock may still pin the vulnerable version.");
+    process.exit(1);
+  }
   process.exit((ctx.allSkippedUnresolvable.length > 0 || ctx.allRolledBackDowngrades.length > 0 || ctx.unverifiedDowngrades > 0) && strictExit ? 1 : 0);
 }
 
@@ -2084,14 +2091,14 @@ function bundleSelfHealNeeded(project: ProjectInfo): boolean {
   }
 }
 
-function applyProjectBumps(project: ProjectInfo, batch: ApplyBatch, ctx: FixLoopContext, outcome: ProjectApplyOutcome, bomMap: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, alignedMemberOk?: (packageName: string, version: string) => boolean | null): void {
+function applyProjectBumps(project: ProjectInfo, batch: ApplyBatch, ctx: FixLoopContext, outcome: ProjectApplyOutcome, bomMap: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, alignedMemberOk?: (packageName: string, version: string) => boolean | null, bootBump?: BootPlatformBump | null): void {
   const projectBumps = bumpsForProject(project, batch);
   const companionExcludes = companionExcludesForProject(project, projectBumps);
   for (const ex of companionExcludes) console.log(`  [${project.label}] fix-bundle exclusion: ${ex.packageName}`);
   const excludes = [...batch.excludes, ...companionExcludes];
   const hasExcludes = isMavenLike(project) && excludes.length > 0;
   if (projectBumps.length === 0 && !hasExcludes && bomMap === null) return;
-  const applyResult = applyManifestBumps(project, projectBumps, excludes, bomMap, protectedPins, batch.packages, alignedMemberOk);
+  const applyResult = applyManifestBumps(project, projectBumps, excludes, bomMap, protectedPins, batch.packages, alignedMemberOk, bootBump);
   for (const w of applyResult.warnings) {
     console.log(`  [${project.label}] ${w}`);
     if (!ctx.applyNotes.includes(w)) ctx.applyNotes.push(w);
@@ -2142,11 +2149,79 @@ function applyProjectRenames(project: ProjectInfo, batch: ApplyBatch, ctx: FixLo
 }
 
 /** Apply this project's share of the batch and record applied entries. */
-function applyProjectFixes(project: ProjectInfo, batch: ApplyBatch, ctx: FixLoopContext, bomMap: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, alignedMemberOk?: (packageName: string, version: string) => boolean | null): ProjectApplyOutcome {
+function applyProjectFixes(project: ProjectInfo, batch: ApplyBatch, ctx: FixLoopContext, bomMap: ReadonlyMap<string, string> | null = null, protectedPins?: ReadonlySet<string>, alignedMemberOk?: (packageName: string, version: string) => boolean | null, bootBump?: BootPlatformBump | null): ProjectApplyOutcome {
   const outcome: ProjectApplyOutcome = { direct: 0, constrained: 0, fileChanges: 0, renamed: false, excludedWritten: [] };
-  applyProjectBumps(project, batch, ctx, outcome, bomMap, protectedPins, alignedMemberOk);
+  applyProjectBumps(project, batch, ctx, outcome, bomMap, protectedPins, alignedMemberOk, bootBump);
   applyProjectRenames(project, batch, ctx, outcome);
   return outcome;
+}
+
+const BOOT_GROUP = "org.springframework.boot";
+const BOOT_BOM = "spring-boot-dependencies";
+const BOOT_VERSION_CAP = 40;
+
+function declaredBoot(project: ProjectInfo): { group: string; artifact: string; version: string } | null {
+  try {
+    if (project.kind === "gradle") {
+      const platform = detectGradlePlatform(project.manifestPath);
+      if (platform && platform.group === BOOT_GROUP && (platform.artifact === BOOT_BOM || platform.artifact === "spring-boot-starter-parent")) {
+        return { group: platform.group, artifact: platform.artifact, version: platform.version };
+      }
+      const plugin = detectSpringBootPlugin(project.manifestPath);
+      if (!plugin) return null;
+      return { group: BOOT_GROUP, artifact: BOOT_BOM, version: plugin.version };
+    }
+    if (project.kind === "maven") return detectMavenBootPlatform(fs.readFileSync(project.manifestPath, "utf-8"));
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** Lowest Boot release that manages every pending fix, or null when Boot is present but no release covers them. */
+async function resolveBootBump(project: ProjectInfo, bumps: BumpRequest[]): Promise<BootPlatformBump | null | undefined> {
+  if (project.kind !== "maven" && project.kind !== "gradle") return undefined;
+  const declared = declaredBoot(project);
+  if (!declared) return undefined;
+  if (offlineFlag) return null;
+  const kind = project.kind === "maven" ? "maven" : "gradle";
+  const currentMap = await fetchBomManagedVersions(project.manifestPath, BOOT_GROUP, BOOT_BOM, declared.version);
+  if (!currentMap) return null;
+  const requirements = bumps.filter(b => {
+    if (b.isDowngrade) return false;
+    if (b.packageName.startsWith(`${BOOT_GROUP}:`)) return false;
+    const managed = currentMap.get(b.packageName);
+    return managed !== undefined && compareMavenVersion(b.targetVersion, managed) > 0;
+  });
+  if (requirements.length === 0) return undefined;
+  const listed = await listAvailableVersions(project.manifestPath, kind, `${BOOT_GROUP}:${declared.artifact}`);
+  if (!listed) return null;
+  const candidates: string[] = [];
+  for (const version of [...listed].sort((a, b) => compareMavenVersion(a, b))) {
+    if (compareMavenVersion(version, declared.version) <= 0) continue;
+    if (!allowMajor && majorOf(version) !== majorOf(declared.version)) continue;
+    candidates.push(version);
+    if (candidates.length >= BOOT_VERSION_CAP) break;
+  }
+  for (const version of candidates) {
+    const managed = await fetchBomManagedVersions(project.manifestPath, BOOT_GROUP, BOOT_BOM, version);
+    const chosen = chooseCoveringPlatformVersion(
+      declared.version,
+      [version],
+      requirements,
+      () => managed,
+      allowMajor,
+    );
+    if (!chosen) continue;
+    return {
+      group: declared.group,
+      artifact: declared.artifact,
+      fromVersion: declared.version,
+      toVersion: chosen,
+      coveredPackages: requirements.map(req => req.packageName),
+    };
+  }
+  return null;
 }
 
 /**
@@ -2159,6 +2234,7 @@ async function buildAlignedMemberPredicate(
   manifestPath: string,
   projectBumps: BumpRequest[],
   classpathPackages: readonly { name: string; version: string }[] | null,
+  kind: "gradle" | "maven" = "gradle",
 ): Promise<((packageName: string, version: string) => boolean | null) | undefined> {
   const checks = predictAlignedChecks(projectBumps, classpathPackages);
   if (checks.length === 0) return undefined;
@@ -2166,7 +2242,7 @@ async function buildAlignedMemberPredicate(
   await Promise.all(checks.map(async check => {
     answers.set(
       `${check.name.toLowerCase()}@${check.version.toLowerCase()}`,
-      await versionPublishedInRepos(manifestPath, "gradle", check.name, check.version),
+      await versionPublishedInRepos(manifestPath, kind, check.name, check.version),
     );
   }));
   return (name, version) => answers.get(`${name.toLowerCase()}@${version.toLowerCase()}`) ?? null;
@@ -2202,10 +2278,15 @@ async function runApplyPass(ctx: FixLoopContext, projectsToTouch: ProjectInfo[],
   // Pre-check family-expansion targets against each Gradle project's repositories BEFORE the
   // transaction (the apply callback must stay synchronous): unpublished members get skipped.
   const alignedPredicates = new Map<string, (name: string, version: string) => boolean | null>();
+  const bootBumps = new Map<string, BootPlatformBump | null>();
   for (const project of projectsToTouch) {
-    if (project.kind !== "gradle") continue;
-    const predicate = await buildAlignedMemberPredicate(project.manifestPath, bumpsForProject(project, batch), batch.packages);
+    if (project.kind !== "gradle" && project.kind !== "maven") continue;
+    const projectBumps = bumpsForProject(project, batch);
+    const kind = project.kind === "maven" ? "maven" : "gradle";
+    const predicate = await buildAlignedMemberPredicate(project.manifestPath, projectBumps, batch.packages, kind);
     if (predicate) alignedPredicates.set(project.manifestPath, predicate);
+    const cover = await resolveBootBump(project, projectBumps);
+    if (cover !== undefined) bootBumps.set(project.manifestPath, cover);
   }
   const applySpinner = defaultSpinnerFactory(
     maxIterations > 1 ? `Pass ${ctx.iteration}/${maxIterations} · Applying fixes...` : "Applying fixes...",
@@ -2218,7 +2299,7 @@ async function runApplyPass(ctx: FixLoopContext, projectsToTouch: ProjectInfo[],
       restore: () => restoreSession(ctx.projects, ctx.allSourceChanged),
       apply: () => {
         for (const project of projectsToTouch) {
-          const per = applyProjectFixes(project, batch, ctx, bomMaps.get(project.manifestPath) ?? null, protectedNames(protectedByProject, project), alignedPredicates.get(project.manifestPath));
+          const per = applyProjectFixes(project, batch, ctx, bomMaps.get(project.manifestPath) ?? null, protectedNames(protectedByProject, project), alignedPredicates.get(project.manifestPath), bootBumps.get(project.manifestPath));
           perOutcomes.push(per);
           outcome.passFileChanges += per.fileChanges;
           outcome.totalDirect += per.direct;

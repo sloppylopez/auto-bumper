@@ -1,5 +1,5 @@
 import type { Finding, AdvisoryEntry } from "../src/lib/types.ts";
-import { buildFixPlan, packageAdvisoryEntries, pickSafeEscapeVersion, planFamilyMigrations, withDowngradeVersion, withNextFixVersion } from "../src/lib/fixer.ts";
+import { alignFamilyBumps, buildFixPlan, familyOf, packageAdvisoryEntries, pickSafeEscapeVersion, planFamilyMigrations, withDowngradeVersion, withNextFixVersion } from "../src/lib/fixer.ts";
 
 const makeFinding = (overrides: Partial<Finding>): Finding => ({
   id: "GHSA-test",
@@ -370,6 +370,20 @@ describe("family consistency", () => {
     expect(plan.fixable.every(c => c.isMajor)).toBe(true);
   });
 
+  it("does not clamp when a sibling is already on the target major", () => {
+    const findings = [
+      makeFinding({ id: "GHSA-b", ecosystem: "maven", packageName: "org.eclipse.jetty:jetty-http", installedVersion: "11.0.24", fixedVersions: ["12.0.12"] }),
+    ];
+    const classpath = [
+      mavenRef("org.eclipse.jetty:jetty-http", "11.0.24"),
+      mavenRef("org.eclipse.jetty:jetty-server", "12.0.8"),
+    ];
+    const plan = buildFixPlan(findings, [], classpath);
+    expect(plan.fixable.length).toBe(1);
+    expect(plan.fixable[0].targetVersion).toBe("12.0.12");
+    expect(plan.fixable[0].familyClamped).toBeUndefined();
+  });
+
   it("leaves a cross-major candidate alone when no family siblings are on the classpath", () => {
     const findings = [
       makeFinding({ id: "GHSA-b", ecosystem: "maven", packageName: "org.eclipse.jetty:jetty-http", installedVersion: "11.0.24", fixedVersions: ["12.0.12"] }),
@@ -485,5 +499,49 @@ describe("planFamilyMigrations", () => {
     const migrations = planFamilyMigrations(classpath, findings);
     expect(migrations.length).toBe(1);
     expect(migrations[0].linesToTry).toEqual([11, 12]);
+  });
+});
+
+describe("alignFamilyBumps", () => {
+  const bump = (packageName: string, targetVersion: string, installedVersion: string) => ({
+    packageName,
+    targetVersion,
+    because: ["GHSA-test"],
+    installedVersion,
+  });
+
+  it("keeps spring-framework off the Boot group", () => {
+    expect(familyOf("org.springframework:spring-core")?.name).toBe("spring-framework");
+    expect(familyOf("org.springframework.boot:spring-boot")).toBeNull();
+    expect(familyOf("org.apache.tomcat.embed:tomcat-embed-core")?.name).toBe("tomcat");
+  });
+
+  it("pulls a jetty sibling up to the same patch", () => {
+    const result = alignFamilyBumps(
+      [bump("org.eclipse.jetty:jetty-server", "12.0.8", "12.0.1")],
+      [
+        { packageName: "org.eclipse.jetty:jetty-server", installedVersion: "12.0.1" },
+        { packageName: "org.eclipse.jetty:jetty-http", installedVersion: "12.0.1" },
+      ],
+    );
+    expect(result.bumps.map(b => `${b.packageName}@${b.targetVersion}`).sort()).toEqual([
+      "org.eclipse.jetty:jetty-http@12.0.8",
+      "org.eclipse.jetty:jetty-server@12.0.8",
+    ]);
+    expect(result.warnings.some(w => w.includes("aligned the whole family"))).toBe(true);
+  });
+
+  it("blocks the family when a sibling does not publish the target", () => {
+    const result = alignFamilyBumps(
+      [bump("org.eclipse.jetty:jetty-server", "12.0.8", "12.0.1")],
+      [
+        { packageName: "org.eclipse.jetty:jetty-server", installedVersion: "12.0.1" },
+        { packageName: "org.eclipse.jetty:jetty-http", installedVersion: "12.0.1" },
+      ],
+      name => (name.endsWith("jetty-http") ? false : true),
+    );
+    expect(result.bumps).toEqual([]);
+    expect(result.warnings[0]).toContain("blocked");
+    expect(result.warnings[0]).toContain("jetty-http");
   });
 });

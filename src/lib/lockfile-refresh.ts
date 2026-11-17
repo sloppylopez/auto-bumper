@@ -54,7 +54,10 @@ export function poetryLockRetry(args: string[], detail: string): string[] | null
 function binName(name: string): string {
   if (process.platform !== "win32") return name;
   // Node does not resolve .cmd shims unless the extension is explicit.
-  if (name === "npm" || name === "yarn" || name === "pnpm") return `${name}.cmd`;
+  // cargo.exe still resolves; spawn retries the bare name when the .cmd shim is missing.
+  if (name === "npm" || name === "yarn" || name === "pnpm" || name === "bun" || name === "poetry" || name === "uv" || name === "cargo") {
+    return `${name}.cmd`;
+  }
   return name;
 }
 
@@ -80,7 +83,8 @@ export function lockRefreshCommands(dir: string, opts: LockRefreshOptions = {}):
       args: ["install", "--package-lock-only", "--ignore-scripts"],
       label: "npm install --package-lock-only",
     });
-  } else if (has("yarn.lock")) {
+  }
+  if (has("yarn.lock")) {
     if (yarnBerryLock(dir)) {
       commands.push({
         bin: binName("yarn"),
@@ -95,13 +99,15 @@ export function lockRefreshCommands(dir: string, opts: LockRefreshOptions = {}):
         warn: "Yarn classic has no lockfile-only install; this runs a full install with scripts ignored.",
       });
     }
-  } else if (has("pnpm-lock.yaml")) {
+  }
+  if (has("pnpm-lock.yaml")) {
     commands.push({
       bin: binName("pnpm"),
       args: ["install", "--lockfile-only", "--ignore-scripts"],
       label: "pnpm install --lockfile-only",
     });
-  } else if (has("bun.lock")) {
+  }
+  if (has("bun.lock")) {
     commands.push({
       bin: binName("bun"),
       args: ["install", "--lockfile-only", "--ignore-scripts"],
@@ -118,6 +124,13 @@ export function lockRefreshCommands(dir: string, opts: LockRefreshOptions = {}):
         label: `cargo update ${flags.join(" ")}`,
       });
     }
+  }
+  if (has("uv.lock")) {
+    commands.push({
+      bin: binName("uv"),
+      args: ["lock"],
+      label: "uv lock",
+    });
   }
   if (has("poetry.lock")) {
     const poetry2 = Number.parseInt(opts.poetryVersion || "", 10) >= 2;
@@ -172,7 +185,13 @@ export function refreshProjectLocks(dir: string, timeoutMs = 300_000, opts: Lock
     ? opts
     : { ...opts, poetryVersion: detectPoetryVersion(dir) };
   return lockRefreshCommands(dir, resolvedOpts).map(command => {
-    let result = spawnCaptured(command.bin, command.args, { cwd: dir, timeout: timeoutMs });
+    let bin = command.bin;
+    let result = spawnCaptured(bin, command.args, { cwd: dir, timeout: timeoutMs });
+    const missingShim = bin.endsWith(".cmd") && result.error && (result.error as NodeJS.ErrnoException).code === "ENOENT";
+    if (missingShim) {
+      bin = bin.slice(0, -4);
+      result = spawnCaptured(bin, command.args, { cwd: dir, timeout: timeoutMs });
+    }
     let label = command.label;
     const retry = result.status === 0 && !result.error ? null : poetryLockRetry(command.args, failureDetail(result));
     if (retry) {

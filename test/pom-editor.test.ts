@@ -586,3 +586,64 @@ describe("legacy managed-block brands", () => {
     });
   });
 });
+
+describe("maven family and boot parent", () => {
+  const pom = [
+    "<project>",
+    "  <parent>",
+    "    <groupId>org.springframework.boot</groupId>",
+    "    <artifactId>spring-boot-starter-parent</artifactId>",
+    "    <version>3.2.5</version>",
+    "  </parent>",
+    "  <dependencies>",
+    "    <dependency>",
+    "      <groupId>org.eclipse.jetty</groupId>",
+    "      <artifactId>jetty-server</artifactId>",
+    "      <version>12.0.1</version>",
+    "    </dependency>",
+    "    <dependency>",
+    "      <groupId>org.eclipse.jetty</groupId>",
+    "      <artifactId>jetty-http</artifactId>",
+    "      <version>12.0.1</version>",
+    "    </dependency>",
+    "  </dependencies>",
+    "</project>",
+  ].join("\n");
+
+  it("bumps the Boot parent instead of pinning one managed module", () => {
+    withTempPom(pom, filePath => {
+      const result = applyBumps(filePath, [{
+        packageName: "org.springframework:spring-web",
+        targetVersion: "6.2.0",
+        because: ["GHSA-test"],
+      }], [], null, undefined, {
+        group: "org.springframework.boot",
+        artifact: "spring-boot-starter-parent",
+        fromVersion: "3.2.5",
+        toVersion: "3.2.6",
+        coveredPackages: ["org.springframework:spring-web"],
+      });
+      const after = readPom(filePath);
+      expect(after).toContain("<version>3.2.6</version>");
+      expect(after).not.toContain("spring-web");
+      expect(result.warnings.some(w => w.includes("3.2.5 → 3.2.6"))).toBe(true);
+    });
+  });
+
+  it("moves a direct Jetty sibling to the same patch", () => {
+    withTempPom(pom, filePath => {
+      applyBumps(filePath, [{
+        packageName: "org.eclipse.jetty:jetty-server",
+        targetVersion: "12.0.8",
+        because: ["GHSA-test"],
+        installedVersion: "12.0.1",
+      }], [], [
+        { name: "org.eclipse.jetty:jetty-server", version: "12.0.1" },
+        { name: "org.eclipse.jetty:jetty-http", version: "12.0.1" },
+      ]);
+      const after = readPom(filePath);
+      expect(versionOf(after, "org.eclipse.jetty", "jetty-server")).toBe("12.0.8");
+      expect(versionOf(after, "org.eclipse.jetty", "jetty-http")).toBe("12.0.8");
+    });
+  });
+});

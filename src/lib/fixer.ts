@@ -142,26 +142,38 @@ function sameMajorTarget(findings: Finding[]): string | undefined {
   return best;
 }
 
+/** One co-versioned line. `exact` matches only that group, so org.springframework does not swallow Boot. */
+export interface CoversionedFamily {
+  name: string;
+  prefixes: readonly string[];
+  exact?: boolean;
+}
+
 /**
- * Co-versioned families: packages that must stay on one major line together on a classpath.
+ * Co-versioned families: packages that must stay on one version together on a classpath.
  * Explicit table — no generic prefix inference, which would false-positive on unrelated
  * groups (e.g. org.apache.commons*).
  */
-export const COVERSIONED_FAMILIES: ReadonlyArray<{ name: string; prefixes: readonly string[] }> = [
+export const COVERSIONED_FAMILIES: readonly CoversionedFamily[] = [
   { name: "jetty", prefixes: ["org.eclipse.jetty"] },
   { name: "netty", prefixes: ["io.netty"] },
   { name: "vertx", prefixes: ["io.vertx"] },
   { name: "jackson", prefixes: ["com.fasterxml.jackson"] },
   { name: "jaxb", prefixes: ["org.glassfish.jaxb"] },
+  { name: "spring-framework", prefixes: ["org.springframework"], exact: true },
+  { name: "log4j", prefixes: ["org.apache.logging.log4j"] },
+  { name: "grpc", prefixes: ["io.grpc"] },
+  { name: "tomcat", prefixes: ["org.apache.tomcat"] },
 ];
 
-/** Family for a package (Maven "group:artifact"; subgroups match via dot boundary); longest prefix wins. */
+/** Family for a package (Maven "group:artifact"). Longest prefix wins. Exact families ignore subgroups. */
 export function familyOf(packageName: string): { name: string; prefix: string } | null {
   const group = packageName.includes(":") ? packageName.slice(0, packageName.indexOf(":")) : packageName;
   let best: { name: string; prefix: string } | null = null;
   for (const fam of COVERSIONED_FAMILIES) {
     for (const prefix of fam.prefixes) {
-      if ((group === prefix || group.startsWith(prefix + ".")) && (!best || prefix.length > best.prefix.length)) {
+      const matches = fam.exact ? group === prefix : group === prefix || group.startsWith(prefix + ".");
+      if (matches && (!best || prefix.length > best.prefix.length)) {
         best = { name: fam.name, prefix };
       }
     }
@@ -211,14 +223,107 @@ export function applyFamilyConsistency(
   return { ...plan, fixable, unfixable };
 }
 
-/** True when a classpath sibling of the family does not move to the target major in this pass. */
+/** True when a classpath sibling of the family is not already on the target major and does not move there. */
 function splitsFamily(
   siblings: ReadonlyArray<Pick<Finding, ClasspathFields>>,
   plannedMajor: ReadonlyMap<string, number>,
   renamedAway: ReadonlySet<string>,
   targetMajor: number,
 ): boolean {
-  return siblings.some(s => plannedMajor.get(s.packageName) !== targetMajor && !renamedAway.has(s.packageName));
+  return siblings.some(s => {
+    if (renamedAway.has(s.packageName)) return false;
+    const planned = plannedMajor.get(s.packageName);
+    if (planned === targetMajor) return false;
+    if (planned === undefined && majorOf(s.installedVersion) === targetMajor) return false;
+    return true;
+  });
+}
+
+/** Bump shape shared by the Maven and Gradle editors. */
+export interface FamilyBump {
+  packageName: string;
+  targetVersion: string;
+  because: string[];
+  isDowngrade?: boolean;
+  installedVersion?: string;
+}
+
+/**
+ * Pull every classpath sibling of a co-versioned family up to the highest planned fix.
+ * A sibling that does not publish that version blocks the whole family move.
+ * `published` false blocks; true or null (unknown) allows.
+ */
+export function alignFamilyBumps<T extends FamilyBump>(
+  bumps: readonly T[],
+  classpath: ReadonlyArray<{ packageName: string; installedVersion: string }> | null | undefined,
+  published?: (packageName: string, version: string) => boolean | null,
+): { bumps: T[]; warnings: string[] } {
+  if (!classpath || classpath.length === 0 || bumps.length === 0) return { bumps: [...bumps], warnings: [] };
+
+  const byFamily = new Map<string, T[]>();
+  for (const bump of bumps) {
+    if (bump.isDowngrade) continue;
+    const fam = familyOf(bump.packageName);
+    if (!fam) continue;
+    const list = byFamily.get(fam.name) ?? [];
+    list.push(bump);
+    byFamily.set(fam.name, list);
+  }
+
+  let next = [...bumps];
+  const warnings: string[] = [];
+  for (const [familyName, familyBumps] of byFamily) {
+    let target = familyBumps[0].targetVersion;
+    for (const bump of familyBumps) {
+      if (comparePackageVersion(bump.targetVersion, target, "maven") > 0) target = bump.targetVersion;
+    }
+    const members = new Map<string, string>();
+    for (const pkg of classpath) {
+      if (familyOf(pkg.packageName)?.name === familyName) members.set(pkg.packageName, pkg.installedVersion);
+    }
+    for (const bump of familyBumps) {
+      if (!members.has(bump.packageName)) members.set(bump.packageName, bump.installedVersion ?? "0");
+    }
+    if (members.size < 2) continue;
+
+    const move: string[] = [];
+    for (const [name, installed] of members) {
+      if (comparePackageVersion(installed, target, "maven") < 0) move.push(name);
+    }
+    if (move.length === 0) continue;
+
+    const blocker = move.find(name => published?.(name, target) === false);
+    if (blocker) {
+      const drop = new Set(members.keys());
+      next = next.filter(bump => bump.isDowngrade || !drop.has(bump.packageName));
+      warnings.push(`${familyName}: family alignment to ${target} blocked — ${blocker} does not publish that version`);
+      continue;
+    }
+
+    const template = familyBumps[0];
+    let changed = false;
+    for (const name of move) {
+      const idx = next.findIndex(bump => bump.packageName === name && !bump.isDowngrade);
+      if (idx === -1) {
+        next.push({
+          ...template,
+          packageName: name,
+          targetVersion: target,
+          because: [`family alignment with ${familyName}`],
+          installedVersion: members.get(name),
+          isDowngrade: false,
+        });
+        changed = true;
+      } else if (comparePackageVersion(next[idx].targetVersion, target, "maven") !== 0) {
+        next[idx] = { ...next[idx], targetVersion: target };
+        changed = true;
+      }
+    }
+    if (changed) {
+      warnings.push(`${familyName}: aligned the whole family on the classpath to ${target} (${move.join(", ")})`);
+    }
+  }
+  return { bumps: next, warnings };
 }
 
 /** Clamp a would-be family-splitting candidate to its same-line fix, or demote it to unfixable. */

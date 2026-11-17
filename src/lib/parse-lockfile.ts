@@ -54,6 +54,7 @@ const LOCKFILES: LockfileSpec[] = [
   { filename: "Cargo.lock", ecosystem: "crates.io" },
   { filename: "requirements.txt", ecosystem: "pypi" },
   { filename: "poetry.lock", ecosystem: "pypi" },
+  { filename: "uv.lock", ecosystem: "pypi" },
   { filename: "pom.xml", ecosystem: "maven" },
   { filename: "build.gradle", ecosystem: "gradle" },
   { filename: "build.gradle.kts", ecosystem: "gradle" },
@@ -145,6 +146,47 @@ function parsePyprojectDepLine(line: string, section: string, filePath: string):
   return pkgs;
 }
 
+/** uv.lock `[[package]]` name + version pairs. */
+export function parseUvLock(filePath: string): ParseResult {
+  const packages: PackageRef[] = [];
+  const warnings: string[] = [];
+  let inPackage = false;
+  let name: string | null = null;
+  let version: string | null = null;
+  const flush = () => {
+    if (inPackage && name && version) {
+      packages.push({
+        ecosystem: "pypi",
+        name: normalizePackageName(name, "pypi"),
+        version,
+        manifestPath: filePath,
+      });
+    }
+    name = null;
+    version = null;
+  };
+  for (const line of fs.readFileSync(filePath, "utf-8").split(/\r?\n/)) {
+    if (/^\s*\[\[package\]\]\s*$/.test(line)) {
+      flush();
+      inPackage = true;
+      continue;
+    }
+    if (/^\s*\[/.test(line)) {
+      flush();
+      inPackage = false;
+      continue;
+    }
+    if (!inPackage) continue;
+    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/.exec(line);
+    if (nameMatch) name = nameMatch[1];
+    const versionMatch = /^\s*version\s*=\s*"([^"]+)"/.exec(line);
+    if (versionMatch) version = versionMatch[1];
+  }
+  flush();
+  if (packages.length === 0) warnings.push(`No packages in ${filePath}`);
+  return { packages, warnings };
+}
+
 function parsePyprojectManifest(filePath: string): ParseResult {
   const packages: PackageRef[] = [];
   const warnings: string[] = [];
@@ -180,7 +222,7 @@ function appendDirectManifests(resolvedDir: string, allPackages: PackageRef[], w
     found = true;
     push(parseCargoManifest(path.join(resolvedDir, "Cargo.toml")));
   }
-  if (!exists("poetry.lock") && !exists("requirements.txt") && exists("pyproject.toml")) {
+  if (!exists("poetry.lock") && !exists("requirements.txt") && !exists("uv.lock") && exists("pyproject.toml")) {
     found = true;
     push(parsePyprojectManifest(path.join(resolvedDir, "pyproject.toml")));
   }
@@ -189,6 +231,7 @@ function appendDirectManifests(resolvedDir: string, allPackages: PackageRef[], w
 
 interface LockfileFlags {
   hasPoetryLock: boolean;
+  hasUvLock: boolean;
   hasPackageLock: boolean;
   hasYarnLock: boolean;
   hasPnpmLock: boolean;
@@ -201,6 +244,7 @@ function detectLockfiles(resolvedDir: string): LockfileFlags {
   const exists = (name: string) => fs.existsSync(path.join(resolvedDir, name));
   return {
     hasPoetryLock: exists("poetry.lock"),
+    hasUvLock: exists("uv.lock"),
     hasPackageLock: exists("package-lock.json"),
     hasYarnLock: exists("yarn.lock"),
     hasPnpmLock: exists("pnpm-lock.yaml"),
@@ -211,7 +255,7 @@ function detectLockfiles(resolvedDir: string): LockfileFlags {
 }
 
 function shouldSkipSpec(spec: LockfileSpec, flags: LockfileFlags): boolean {
-  if (spec.filename === "requirements.txt") return flags.hasPoetryLock;
+  if (spec.filename === "requirements.txt") return flags.hasPoetryLock || flags.hasUvLock;
   // Prefer package-lock > yarn > pnpm for npm trees
   switch (spec.filename) {
     case "yarn.lock":
@@ -237,7 +281,9 @@ function parseNonGradleSpec(spec: LockfileSpec, filePath: string, warnings: stri
     case "crates.io":
       return parseCargoLock(filePath);
     case "pypi":
-      return spec.filename === "poetry.lock" ? parsePoetryLock(filePath) : parseRequirementsTxt(filePath);
+      if (spec.filename === "poetry.lock") return parsePoetryLock(filePath);
+      if (spec.filename === "uv.lock") return parseUvLock(filePath);
+      return parseRequirementsTxt(filePath);
     case "maven":
       return parsePomXml(filePath);
     default:
