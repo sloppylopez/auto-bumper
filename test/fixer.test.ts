@@ -513,6 +513,9 @@ describe("alignFamilyBumps", () => {
   it("keeps spring-framework off the Boot group", () => {
     expect(familyOf("org.springframework:spring-core")?.name).toBe("spring-framework");
     expect(familyOf("org.springframework.boot:spring-boot")).toBeNull();
+    expect(familyOf("org.springframework.security:spring-security-web")?.name).toBe("spring-security");
+    expect(familyOf("io.projectreactor:reactor-core")?.name).toBe("reactor");
+    expect(familyOf("io.projectreactor.netty:reactor-netty")?.name).toBe("reactor-netty");
     expect(familyOf("org.apache.tomcat.embed:tomcat-embed-core")?.name).toBe("tomcat");
   });
 

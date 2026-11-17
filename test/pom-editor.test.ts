@@ -646,4 +646,27 @@ describe("maven family and boot parent", () => {
       expect(versionOf(after, "org.eclipse.jetty", "jetty-http")).toBe("12.0.8");
     });
   });
+
+  it("bumps a Quarkus BOM parent when the extension shares its version", () => {
+    const quarkus = [
+      "<project>",
+      "  <parent>",
+      "    <groupId>io.quarkus.platform</groupId>",
+      "    <artifactId>quarkus-bom</artifactId>",
+      "    <version>3.8.1</version>",
+      "  </parent>",
+      "</project>",
+    ].join("\n");
+    withTempPom(quarkus, filePath => {
+      applyBumps(filePath, [{
+        packageName: "io.quarkus:quarkus-rest",
+        targetVersion: "3.8.5",
+        because: ["GHSA-test"],
+        installedVersion: "3.8.1",
+      }]);
+      const after = readPom(filePath);
+      expect(after).toContain("<version>3.8.5</version>");
+      expect(after).not.toContain("quarkus-rest");
+    });
+  });
 });

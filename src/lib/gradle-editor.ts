@@ -1834,9 +1834,14 @@ function applyCatalogBumps(buildFile: string, bumps: BumpRequest[]): string[] {
     if (!group || !artifact) continue;
     const g = escapeRegex(group);
     const a = escapeRegex(artifact);
-    const moduleRef = new RegExp(String.raw`module\s*=\s*["']${g}:${a}["'][^\n]*version\.ref\s*=\s*["']([^"']+)["']`);
-    const refFirst = new RegExp(String.raw`version\.ref\s*=\s*["']([^"']+)["'][^\n]*module\s*=\s*["']${g}:${a}["']`);
-    const ref = moduleRef.exec(content)?.[1] || refFirst.exec(content)?.[1];
+    const refPatterns = [
+      new RegExp(String.raw`module\s*=\s*["']${g}:${a}["'][^\n]*version\.ref\s*=\s*["']([^"']+)["']`),
+      new RegExp(String.raw`version\.ref\s*=\s*["']([^"']+)["'][^\n]*module\s*=\s*["']${g}:${a}["']`),
+      new RegExp(String.raw`group\s*=\s*["']${g}["'][^\n]*name\s*=\s*["']${a}["'][^\n]*version\.ref\s*=\s*["']([^"']+)["']`),
+      new RegExp(String.raw`name\s*=\s*["']${a}["'][^\n]*group\s*=\s*["']${g}["'][^\n]*version\.ref\s*=\s*["']([^"']+)["']`),
+      new RegExp(String.raw`version\.ref\s*=\s*["']([^"']+)["'][^\n]*group\s*=\s*["']${g}["'][^\n]*name\s*=\s*["']${a}["']`),
+    ];
+    const ref = refPatterns.map(re => re.exec(content)?.[1]).find(Boolean);
     if (ref) {
       const next = replaceTomlAlias(content, ref, bump.targetVersion);
       if (next && next !== content) {
@@ -1845,9 +1850,14 @@ function applyCatalogBumps(buildFile: string, bumps: BumpRequest[]): string[] {
       }
       continue;
     }
-    const inline = new RegExp(String.raw`(module\s*=\s*["']${g}:${a}["'][^\n]*version\s*=\s*")([^"]+)(")`);
-    const hit = inline.exec(content);
-    if (!hit) continue;
+    const inlinePatterns = [
+      new RegExp(String.raw`(module\s*=\s*["']${g}:${a}["'][^\n]*version\s*=\s*")([^"]+)(")`),
+      new RegExp(String.raw`(group\s*=\s*["']${g}["'][^\n]*name\s*=\s*["']${a}["'][^\n]*version\s*=\s*")([^"]+)(")`),
+      new RegExp(String.raw`(name\s*=\s*["']${a}["'][^\n]*group\s*=\s*["']${g}["'][^\n]*version\s*=\s*")([^"]+)(")`),
+    ];
+    const inline = inlinePatterns.find(re => re.exec(content));
+    const hit = inline?.exec(content);
+    if (!inline || !hit) continue;
     if (compareMavenVersion(hit[2], bump.targetVersion) >= 0) continue;
     content = content.replace(inline, `$1${bump.targetVersion}$3`);
     changed.push(bump.packageName);
@@ -1942,14 +1952,14 @@ export function applyBumps(
   const appliedTargets: Record<string, string> = {};
   const coveredBumps = applyBootCover(filePath, bumps, bootBump, appliedTargets, result);
   content = fs.readFileSync(filePath, "utf-8");
-  const catalogDirect = applyCatalogBumps(filePath, coveredBumps);
-  let remainingBumps = coveredBumps.filter(b => !catalogDirect.includes(b.packageName));
+  let remainingBumps = coveredBumps;
 
   // BOM policy: a fix crossing the minor/major line of a BOM-managed artifact family is only safe
   // to force-pin when no sibling shares the installed version's release line — otherwise it
   // desynchronizes them (e.g. netty-codec-http 4.2.x inside a 4.1.x stack breaks the HTTP pipeline).
   // If the artifact belongs to the detected platform's family, bump the whole platform; if a
   // same-line sibling exists, skip and warn; independently-versioned families (e.g. guava) are pinned.
+  // Family alignment runs before the catalog write so a sibling on its own version.ref moves too.
   const enforced = hasEnforcedPlatform(content);
   const springDm = hasSpringDependencyManagement(content);
   const platform = detectGradlePlatform(filePath);
@@ -1968,6 +1978,8 @@ export function applyBumps(
     remainingBumps = aligned.bumps;
     result.warnings.push(...aligned.warnings);
   }
+  const catalogDirect = applyCatalogBumps(filePath, remainingBumps);
+  remainingBumps = remainingBumps.filter(b => !catalogDirect.includes(b.packageName));
   if (enforced) {
     remainingBumps = skipCrossMinorBomBumps(content, remainingBumps, result, platform, bomManaged, classpathPackages ?? null, alignedMemberOk);
   }

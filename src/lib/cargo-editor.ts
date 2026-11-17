@@ -8,6 +8,7 @@
  * 4. Write updated Cargo.toml preserving comments and formatting
  */
 import fs from "node:fs";
+import path from "node:path";
 import { backupFile, discardBackup as removeBackups, restoreFile } from "./backup.ts";
 
 export interface BumpRequest {
@@ -63,13 +64,54 @@ export function applyBumps(cargoTomlPath: string, bumps: BumpRequest[], _exclude
     if (result.changed) {
       content = result.newContent;
       bumped.push(result.label);
-    } else {
-      missed.push(bump.packageName);
+      continue;
     }
+    if (isWorkspaceInherited(content, bump.packageName) && bumpWorkspaceCopy(cargoTomlPath, bump.packageName, bump.targetVersion)) {
+      bumped.push(`${bump.packageName}: workspace -> ${bump.targetVersion}`);
+      continue;
+    }
+    missed.push(bump.packageName);
   }
 
   fs.writeFileSync(cargoTomlPath, content);
   return { bumped, missed, warnings };
+}
+
+/** `name = { workspace = true }` or `version.workspace = true` — the version lives in the workspace manifest. */
+function isWorkspaceInherited(content: string, name: string): boolean {
+  const escaped = escapeRegex(name);
+  const re = new RegExp(
+    String.raw`(^|\n)[ \t]*${escaped}[ \t]*=[ \t]*\{[^}\n]*\b(?:workspace|version\.workspace)[ \t]*=[ \t]*true\b`,
+  );
+  return re.test(content);
+}
+
+/** Walk parents for the Cargo.toml that owns [workspace.dependencies]. */
+function findWorkspaceManifest(fromFile: string): string | null {
+  const start = path.resolve(fromFile);
+  let dir = path.dirname(start);
+  for (let i = 0; i < 10; i++) {
+    const candidate = path.join(dir, "Cargo.toml");
+    if (path.resolve(candidate) !== start && fs.existsSync(candidate)) {
+      const text = fs.readFileSync(candidate, "utf-8");
+      if (/^\s*\[workspace(?:\.dependencies)?\]\s*$/m.test(text)) return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/** Rewrite the workspace copy of an inherited dependency. Returns false when no version string is there. */
+function bumpWorkspaceCopy(fromFile: string, name: string, target: string): boolean {
+  const root = findWorkspaceManifest(fromFile);
+  if (!root) return false;
+  const text = fs.readFileSync(root, "utf-8");
+  const result = tryApplyBump(text, name, target);
+  if (!result.changed) return false;
+  fs.writeFileSync(root, result.newContent);
+  return true;
 }
 
 /** Try to apply a single bump — returns changed state with updated content */

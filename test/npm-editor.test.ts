@@ -69,4 +69,20 @@ describe("npm pins and catalogs", () => {
       expect(result.missed).toEqual([]);
     }, { "pnpm-workspace.yaml": yaml });
   });
+
+  it("raises a yarn selector pin and an exact npm selector", () => {
+    withTempPackage({
+      dependencies: { foo: "^1.2.0" },
+      resolutions: { "**/foo": "1.2.3" },
+      overrides: { "foo@1.2.3": "1.2.3" },
+    }, filePath => {
+      applyBumps(filePath, [{ packageName: "foo", targetVersion: "1.2.4", because: ["GHSA-test"] }]);
+      const pkg = JSON.parse(fs.readFileSync(filePath, "utf-8")) as {
+        resolutions: { "**/foo": string };
+        overrides: { "foo@1.2.3": string };
+      };
+      expect(pkg.resolutions["**/foo"]).toBe("1.2.4");
+      expect(pkg.overrides["foo@1.2.3"]).toBe("1.2.4");
+    });
+  });
 });

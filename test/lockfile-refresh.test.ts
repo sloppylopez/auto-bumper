@@ -44,6 +44,14 @@ describe("lockfile refresh commands", () => {
     const bunDir = tempDir();
     fs.writeFileSync(path.join(bunDir, "bun.lock"), "");
     expect(lockRefreshCommands(bunDir).map(c => c.label)).toEqual(["bun install --lockfile-only --ignore-scripts"]);
+    const shrink = tempDir();
+    fs.writeFileSync(path.join(shrink, "npm-shrinkwrap.json"), "{}");
+    expect(lockRefreshCommands(shrink).map(c => c.label)).toEqual(["npm install --package-lock-only"]);
+    const bunb = tempDir();
+    fs.writeFileSync(path.join(bunb, "bun.lockb"), "");
+    expect(lockRefreshCommands(bunb).map(c => c.label)).toEqual(["bun install --lockfile-only --ignore-scripts"]);
+    fs.rmSync(shrink, { recursive: true, force: true });
+    fs.rmSync(bunb, { recursive: true, force: true });
     fs.rmSync(yarn, { recursive: true, force: true });
     fs.rmSync(pnpm, { recursive: true, force: true });
     fs.rmSync(bunDir, { recursive: true, force: true });

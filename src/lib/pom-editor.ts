@@ -14,7 +14,7 @@ import {
 } from "./brand.ts";
 import { alignFamilyBumps, familyOf } from "./fixer.ts";
 import { compareMavenVersion } from "./matcher.ts";
-import type { ApplyResult, BootPlatformBump, BumpRequest, ExcludeRequest, RenameRequest } from "./gradle-editor.ts";
+import { sameGroupFamily, type ApplyResult, type BootPlatformBump, type BumpRequest, type ExcludeRequest, type RenameRequest } from "./gradle-editor.ts";
 
 export type { ApplyResult, BumpRequest, ExcludeRequest, RenameRequest };
 
@@ -752,6 +752,76 @@ function rewriteMavenPlatform(content: string, boot: BootPlatformBump): { conten
   return { content, wrote };
 }
 
+function majorOf(version: string): string {
+  return /^(\d+)/.exec(version)?.[1] ?? "";
+}
+
+/** Parent and import-scoped BOMs whose version is a single literal or property. */
+function detectMavenUnifiedPlatforms(content: string): { group: string; artifact: string; version: string }[] {
+  const found: { group: string; artifact: string; version: string }[] = [];
+  const consider = (block: string) => {
+    const group = /<groupId>\s*([^<]+?)\s*<\/groupId>/.exec(block)?.[1];
+    const artifact = /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(block)?.[1];
+    const raw = /<version>\s*([^<]+?)\s*<\/version>/.exec(block)?.[1];
+    if (!group || !artifact || !raw) return;
+    const prop = /^\$\{([^}]+)\}$/.exec(raw.trim());
+    const version = prop ? new RegExp(`<${prop[1]}>([^<]+)</${prop[1]}>`).exec(content)?.[1]?.trim() : raw.trim();
+    if (!version || version.includes("${")) return;
+    found.push({ group, artifact, version });
+  };
+  const parent = /<parent>([\s\S]*?)<\/parent>/.exec(content);
+  if (parent && /<artifactId>\s*[^<]*bom[^<]*\s*<\/artifactId>/i.test(parent[1])) consider(parent[1]);
+  for (const dep of content.match(/<dependency>[\s\S]*?<\/dependency>/g) ?? []) {
+    if (/<scope>\s*import\s*<\/scope>/.test(dep)) consider(dep);
+  }
+  return found;
+}
+
+/**
+ * When a managed artifact is released on the BOM's own version (Quarkus, Jackson BOM),
+ * move that BOM instead of pinning one module. Spring Framework stays off this path:
+ * its versions are not the Boot version.
+ */
+function routeUnifiedMavenPlatforms(
+  content: string,
+  bumps: BumpRequest[],
+  result: ApplyResult,
+): { content: string; bumps: BumpRequest[] } {
+  let next = content;
+  let working = [...bumps];
+  for (const platform of detectMavenUnifiedPlatforms(next)) {
+    const routed = working.filter(b => {
+      if (b.isDowngrade || !b.installedVersion) return false;
+      const group = b.packageName.split(":")[0] ?? "";
+      if (!sameGroupFamily(group, platform.group)) return false;
+      if (compareMavenVersion(b.installedVersion, platform.version) !== 0) return false;
+      if (majorOf(b.targetVersion) !== majorOf(platform.version)) return false;
+      return compareMavenVersion(b.targetVersion, platform.version) > 0;
+    });
+    if (routed.length === 0) continue;
+    const target = routed.reduce(
+      (max, b) => compareMavenVersion(b.targetVersion, max) > 0 ? b.targetVersion : max,
+      platform.version,
+    );
+    const rewritten = rewriteMavenPlatform(next, {
+      group: platform.group,
+      artifact: platform.artifact,
+      fromVersion: platform.version,
+      toVersion: target,
+      coveredPackages: routed.map(b => b.packageName),
+    });
+    if (!rewritten.wrote) continue;
+    next = rewritten.content;
+    for (const b of routed) {
+      result.direct.push(`${b.packageName}: via ${platform.group}:${platform.artifact} ${platform.version} → ${target}`);
+    }
+    result.warnings.push(`Bumped ${platform.group}:${platform.artifact} ${platform.version} → ${target} — ${routed.length} managed fix(es) move with the platform.`);
+    const covered = new Set(routed.map(b => b.packageName));
+    working = working.filter(b => !covered.has(b.packageName));
+  }
+  return { content: next, bumps: working };
+}
+
 export function applyBumps(
   filePath: string,
   bumps: BumpRequest[],
@@ -784,6 +854,9 @@ export function applyBumps(
       result.warnings.push(`Spring Boot platform was not bumped — forcing ${pending.map(b => b.packageName).join(", ")} above the BOM`);
     }
   }
+  const unified = routeUnifiedMavenPlatforms(content, working, result);
+  content = unified.content;
+  working = unified.bumps;
   if (classpathPackages && classpathPackages.length > 0) {
     const aligned = alignFamilyBumps(
       working,

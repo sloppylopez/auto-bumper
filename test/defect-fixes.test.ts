@@ -150,6 +150,43 @@ describe("python manifest rewrite", () => {
     }
   });
 
+  it("raises uv constraints, dependency groups, and an included constraints file", () => {
+    const dir = tempDir();
+    const req = path.join(dir, "requirements.txt");
+    const constraints = path.join(dir, "constraints.txt");
+    const py = path.join(dir, "pyproject.toml");
+    fs.writeFileSync(req, "-c constraints.txt\nrequests==2.31.0\n");
+    fs.writeFileSync(constraints, "requests==2.31.0\n");
+    fs.writeFileSync(py, [
+      "[dependency-groups]",
+      "dev = [\"pytest==8.0.0\"]",
+      "",
+      "[tool.uv]",
+      "constraint-dependencies = [\"requests==2.31.0\"]",
+      "override-dependencies = [\"pytest==8.0.0\"]",
+      "",
+      "[tool.poetry.dependencies]",
+      "httpx = { version = \"0.26.0\", extras = [\"http2\"] }",
+      "",
+    ].join("\n"));
+    try {
+      applyToRequirementsTxt(req, [{ packageName: "requests", targetVersion: "2.32.3", because: [] }]);
+      applyToPyprojectToml(py, [
+        { packageName: "requests", targetVersion: "2.32.3", because: [] },
+        { packageName: "pytest", targetVersion: "8.2.0", because: [] },
+        { packageName: "httpx", targetVersion: "0.27.0", because: [] },
+      ]);
+      expect(fs.readFileSync(constraints, "utf-8")).toContain("requests==2.32.3");
+      const text = fs.readFileSync(py, "utf-8");
+      expect(text).toContain("pytest==8.2.0");
+      expect(text).toContain("requests==2.32.3");
+      expect(text).toContain("version = \"0.27.0\"");
+      expect(text).toContain("http2");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("turns <= and < into a floor that includes the fix", () => {
     const dir = tempDir();
     const req = path.join(dir, "requirements.txt");
@@ -235,6 +272,23 @@ describe("cargo rewrite", () => {
       const text = fs.readFileSync(file, "utf-8");
       expect(text).toContain("new_crate = \"2.0.0\"");
       expect(text).not.toContain("old_crate");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bumps the workspace copy when a member inherits the version", () => {
+    const dir = tempDir();
+    const memberDir = path.join(dir, "crates", "core");
+    fs.mkdirSync(memberDir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "Cargo.toml"), "[workspace]\nmembers = [\"crates/core\"]\n\n[workspace.dependencies]\nserde = \"1.0.0\"\n");
+    const member = path.join(memberDir, "Cargo.toml");
+    fs.writeFileSync(member, "[dependencies]\nserde = { workspace = true }\n");
+    try {
+      const result = applyCargoBumps(member, [{ packageName: "serde", targetVersion: "1.0.210", because: [] }]);
+      expect(fs.readFileSync(path.join(dir, "Cargo.toml"), "utf-8")).toContain("serde = \"1.0.210\"");
+      expect(fs.readFileSync(member, "utf-8")).toContain("workspace = true");
+      expect(result.missed).not.toContain("serde");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -414,6 +468,37 @@ describe("gradle catalog and kotlin pin", () => {
       expect(toml).toContain("jackson = \"2.17.0\"");
       const build = fs.readFileSync(path.join(dir, "build.gradle.kts"), "utf-8");
       expect(build).not.toContain("implementation('");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("moves a catalog sibling that has its own version ref", () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "gradle"));
+    fs.writeFileSync(path.join(dir, "build.gradle"), "dependencies {\n}\n");
+    fs.writeFileSync(path.join(dir, "gradle", "libs.versions.toml"), [
+      "[versions]",
+      "jettyServer = \"12.0.1\"",
+      "jettyHttp = \"12.0.1\"",
+      "[libraries]",
+      "jetty-server = { module = \"org.eclipse.jetty:jetty-server\", version.ref = \"jettyServer\" }",
+      "jetty-http = { group = \"org.eclipse.jetty\", name = \"jetty-http\", version.ref = \"jettyHttp\" }",
+      "",
+    ].join("\n"));
+    try {
+      applyGradleBumps(path.join(dir, "build.gradle"), [{
+        packageName: "org.eclipse.jetty:jetty-server",
+        targetVersion: "12.0.8",
+        because: ["GHSA-test"],
+        installedVersion: "12.0.1",
+      }], [], null, undefined, [
+        { name: "org.eclipse.jetty:jetty-server", version: "12.0.1" },
+        { name: "org.eclipse.jetty:jetty-http", version: "12.0.1" },
+      ]);
+      const toml = fs.readFileSync(path.join(dir, "gradle", "libs.versions.toml"), "utf-8");
+      expect(toml).toContain("jettyServer = \"12.0.8\"");
+      expect(toml).toContain("jettyHttp = \"12.0.8\"");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

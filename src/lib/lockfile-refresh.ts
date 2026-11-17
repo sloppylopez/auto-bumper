@@ -77,7 +77,7 @@ function yarnBerryLock(dir: string): boolean {
 export function lockRefreshCommands(dir: string, opts: LockRefreshOptions = {}): LockRefreshCommand[] {
   const has = (name: string) => fs.existsSync(path.join(dir, name));
   const commands: LockRefreshCommand[] = [];
-  if (has("package-lock.json")) {
+  if (has("package-lock.json") || has("npm-shrinkwrap.json")) {
     commands.push({
       bin: binName("npm"),
       args: ["install", "--package-lock-only", "--ignore-scripts"],
@@ -107,7 +107,7 @@ export function lockRefreshCommands(dir: string, opts: LockRefreshOptions = {}):
       label: "pnpm install --lockfile-only",
     });
   }
-  if (has("bun.lock")) {
+  if (has("bun.lock") || has("bun.lockb")) {
     commands.push({
       bin: binName("bun"),
       args: ["install", "--lockfile-only", "--ignore-scripts"],

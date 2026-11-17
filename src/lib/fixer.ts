@@ -161,9 +161,16 @@ export const COVERSIONED_FAMILIES: readonly CoversionedFamily[] = [
   { name: "jackson", prefixes: ["com.fasterxml.jackson"] },
   { name: "jaxb", prefixes: ["org.glassfish.jaxb"] },
   { name: "spring-framework", prefixes: ["org.springframework"], exact: true },
+  { name: "spring-security", prefixes: ["org.springframework.security"], exact: true },
   { name: "log4j", prefixes: ["org.apache.logging.log4j"] },
   { name: "grpc", prefixes: ["io.grpc"] },
   { name: "tomcat", prefixes: ["org.apache.tomcat"] },
+  { name: "reactor", prefixes: ["io.projectreactor"], exact: true },
+  { name: "reactor-netty", prefixes: ["io.projectreactor.netty"], exact: true },
+  { name: "micrometer", prefixes: ["io.micrometer"], exact: true },
+  { name: "okhttp3", prefixes: ["com.squareup.okhttp3"], exact: true },
+  { name: "hibernate-orm", prefixes: ["org.hibernate.orm"], exact: true },
+  { name: "slf4j", prefixes: ["org.slf4j"], exact: true },
 ];
 
 /** Family for a package (Maven "group:artifact"). Longest prefix wins. Exact families ignore subgroups. */

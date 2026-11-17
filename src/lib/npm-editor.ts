@@ -148,13 +148,22 @@ function writeTransitiveOverride(
   return { changed: true, label: "override" };
 }
 
+/** Bare name, name@version, a yarn glob prefix, and a nested parent>name. A scoped name keeps its leading @. */
+function overrideKeyMatches(key: string, name: string): boolean {
+  let leaf = key.trim();
+  const nested = leaf.lastIndexOf(">");
+  if (nested >= 0) leaf = leaf.slice(nested + 1).trim();
+  if (leaf.startsWith("**/")) leaf = leaf.slice(3);
+  return leaf === name || leaf.startsWith(`${name}@`);
+}
+
 /** Raise every string pin of `name` to the exact target. Nested override objects keep their other keys. */
 function raiseOverridePins(pkg: PackageJsonShape, name: string, target: string): boolean {
   let changed = false;
   const touch = (node: unknown): void => {
     if (!node || typeof node !== "object" || Array.isArray(node)) return;
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-      if (key === name) {
+      if (overrideKeyMatches(key, name)) {
         if (typeof value === "string") {
           if (value !== target) {
             (node as Record<string, unknown>)[key] = target;
