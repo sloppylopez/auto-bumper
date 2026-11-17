@@ -18,7 +18,7 @@ import type { FixCandidate, FixPlan } from "../src/lib/fixer.ts";
 import { bumpApplyMethod, normalizeBumpApplyResult, type BumpApplyResult } from "../src/lib/apply-method.ts";
 import { companionExclusions } from "../src/lib/fix-bundles.ts";
 import { selectUnresolvableRollbacks } from "../src/lib/unresolvable.ts";
-import { findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
+import { buildVariantCandidates, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
 import { computeProtectedPins, fetchBomManagedVersions } from "../src/lib/bom-managed.ts";
 import { compareMavenVersion, isVersionAffected, isVersionAffectedByAdvisories, matchVulnerabilities } from "../src/lib/matcher.ts";
 import {
@@ -273,9 +273,11 @@ interface PlanReportOptions {
   applied: AppliedBump[];
   unfixableRemaining: FixCandidate[];
   excludeFailed?: Set<string>;
+  excludeRefused?: Set<string>;
   labels: string[];
   skippedMajors: FixCandidate[];
   skippedUnpublished?: FixCandidate[];
+  applyNotes?: string[];
   remainingFindings?: Array<{ packageName: string; installedVersion: string; id: string; aliases: string[] }>;
   skippedRenames?: FixCandidate[];
   healthWarnings?: string[];
@@ -299,6 +301,14 @@ function pushApplied(lines: string[], applied: AppliedBump[]): void {
     const ref = a.latest ? "(latest)" : a.findingIds.length > 0 ? `[${a.findingIds.join(", ")}]` : "(co-versioned pin)";
     lines.push(`- ${a.packageName}: ${a.from} -> ${a.to} (${a.method}) ${ref}`);
   }
+  lines.push("");
+}
+
+/** Manifest edits and skips made by the apply step that are not vulnerability fixes (stale-pin cleanup, force overrides, …). */
+function pushApplyNotes(lines: string[], notes: string[]): void {
+  if (notes.length === 0) return;
+  lines.push(`## Apply notes (${notes.length})`, "");
+  for (const n of notes) lines.push(`- ${n}`);
   lines.push("");
 }
 
@@ -377,7 +387,7 @@ function pushSkippedUnresolvable(lines: string[], skippedUnresolvable: AppliedBu
   lines.push(...formatUnresolvableSection(skippedUnresolvable));
 }
 
-function pushUnfixable(lines: string[], unfixable: FixCandidate[], unfixableRemaining: FixCandidate[], excludeFailed?: Set<string>): void {
+function pushUnfixable(lines: string[], unfixable: FixCandidate[], unfixableRemaining: FixCandidate[], excludeFailed?: Set<string>, excludeRefused?: Set<string>): void {
   const all = collectUnfixable(unfixable, unfixableRemaining);
   if (all.length === 0) return;
   lines.push(`## Unfixable (${all.length})`, "");
@@ -391,6 +401,8 @@ function pushUnfixable(lines: string[], unfixable: FixCandidate[], unfixableRema
       lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV; GA downgrade target ${u.downgradeTarget} available (below introduced ${u.introduced ?? "?"}) — pass --allow-downgrades to apply it${crossesMajor ? ` (crosses major boundary — also pass --allow-major)` : ""}${u.preReleaseOnlyFix ? ` (forward fix exists only as pre-release ${u.preReleaseOnlyFix})` : ""}`);
     } else if (u.preReleaseOnlyFix) {
       lines.push(`- ${u.packageName}@${u.installedVersion} — no GA fix available; only pre-release ${u.preReleaseOnlyFix} fixes this — manual decision required (accept the pre-release, or --exclude=${u.packageName})`);
+    } else if (excludeRefused?.has(u.packageName)) {
+      lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV; auto-exclusion was refused (still required on the resolved classpath or imported by source) — use --exclude=${u.packageName} to stop reporting it, or pass --force-exclude=${u.packageName} if you accept removing it from the classpath`);
     } else {
       lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV (consider --exclude=${u.packageName}, or re-run with --apply-excludes)`);
     }
@@ -415,6 +427,7 @@ function planMarkdown(plan: FixPlan, opts: PlanReportOptions): string {
   pushHealthWarnings(lines, opts.healthWarnings ?? []);
   pushFamilyMigrations(lines, opts.familyMigrations ?? []);
   pushApplied(lines, opts.applied);
+  pushApplyNotes(lines, opts.applyNotes ?? []);
   pushPlannedBumps(lines, [...plan.fixable, ...plan.downgrades]);
   pushPlannedRenames(lines, plan.renames);
   pushSourceMigrations(lines, opts.sourceMigrations ?? null, opts.skippedSourceMigrations ?? false);
@@ -422,7 +435,7 @@ function planMarkdown(plan: FixPlan, opts: PlanReportOptions): string {
   pushSkippedMajors(lines, opts.skippedMajors);
   pushSkippedUnpublished(lines, opts.skippedUnpublished ?? []);
   pushSkippedUnresolvable(lines, opts.skippedUnresolvable ?? []);
-  pushUnfixable(lines, plan.unfixable, opts.unfixableRemaining, opts.excludeFailed);
+  pushUnfixable(lines, plan.unfixable, opts.unfixableRemaining, opts.excludeFailed, opts.excludeRefused);
   pushRemainingFindings(lines, opts.remainingFindings ?? []);
   return lines.join("\n");
 }
@@ -443,6 +456,8 @@ function pushReportStatus(lines: string[], plan: FixPlan, opts: PlanReportOption
   const warnings = opts.healthWarnings ?? [];
   if (warnings.length > 0) status.push(`Warnings ${warnings.length}`);
   if (opts.applied.length > 0) status.push(`Applied ${opts.applied.length}`);
+  const applyNotes = opts.applyNotes ?? [];
+  if (applyNotes.length > 0) status.push(`Apply notes ${applyNotes.length}`);
   const planned = plan.fixable.length + plan.downgrades.length + plan.renames.length;
   if (planned > 0) status.push(`Planned ${planned}`);
   const families = opts.familyMigrations ?? [];
@@ -550,10 +565,11 @@ export async function filterByExcludeGate(
   failed: Set<string>,
   packages: PackageRef[],
   forceExclude: Set<string>,
-): Promise<{ approved: FixCandidate[]; warnings: string[] }> {
+): Promise<{ approved: FixCandidate[]; warnings: string[]; refused: Set<string> }> {
   const approved: FixCandidate[] = [];
   const warnings: string[] = [];
-  if (!projects.some(isMavenLike)) return { approved, warnings };
+  const refused = new Set<string>();
+  if (!projects.some(isMavenLike)) return { approved, warnings, refused };
   // coordinate (lowercase) -> PackageRef, so each candidate's own dependents can be read from its requiredBy edge list.
   const byCoord = new Map<string, PackageRef>();
   for (const p of packages) byCoord.set(p.name.toLowerCase(), p);
@@ -569,6 +585,7 @@ export async function filterByExcludeGate(
     const dependents = [...(byCoord.get(c.packageName.toLowerCase())?.requiredBy ?? [])];
     if (dependents.length > 0 && !forceExclude.has(c.packageName.toLowerCase())) {
       warnings.push(`Refused to exclude ${c.packageName} (no fix version): required by ${dependents.join(", ")} on the resolved classpath — removing it from all configurations breaks class loading. Exclude it manually in the manifest if you accept the risk, or pass --force-exclude=${c.packageName}.`);
+      refused.add(c.packageName);
       continue;
     }
     // Source-import guard: excluding an artifact whose packages the code imports directly breaks compilation
@@ -578,6 +595,7 @@ export async function filterByExcludeGate(
       const importers = projects.filter(isMavenLike).flatMap(p => findJavaImportUsages(path.dirname(p.manifestPath), group));
       if (importers.length > 0 && !forceExclude.has(c.packageName.toLowerCase())) {
         warnings.push(`Refused to exclude ${c.packageName} (no fix version): source code imports ${group}.* (${importers.slice(0, 3).join(", ")}${importers.length > 3 ? ", …" : ""}) — excluding it breaks compilation. Exclude it manually in the manifest if you accept the risk, or pass --force-exclude=${c.packageName}.`);
+        refused.add(c.packageName);
         continue;
       }
     }
@@ -594,7 +612,7 @@ export async function filterByExcludeGate(
     }
   }
 
-  return { approved, warnings };
+  return { approved, warnings, refused };
 }
 
 async function filterBySourceGate(
@@ -1090,11 +1108,32 @@ function mergeLatestCandidates(fixable: FixCandidate[], latest: FixCandidate[]):
   }
 }
 
+/** A published `-jre`/`-android` build of an unpublished target, preferring the installed version's own variant. */
+async function findPublishedBuildVariant(
+  mavenProject: ProjectInfo & { kind: "maven" | "gradle" },
+  packageName: string,
+  targetVersion: string,
+  installedVersion: string,
+): Promise<string | null> {
+  for (const candidate of buildVariantCandidates(targetVersion, installedVersion)) {
+    const key = `${packageName.toLowerCase()}@${candidate.toLowerCase()}`;
+    let published = publishedVersionCache.get(key);
+    if (published === undefined) {
+      published = await versionPublishedInRepos(mavenProject.manifestPath, mavenProject.kind, packageName, candidate);
+      publishedVersionCache.set(key, published);
+    }
+    if (published === true) return candidate;
+  }
+  return null;
+}
+
 /**
  * Drop maven candidates whose advisory target version is not published in any of the
  * project's repositories. Vendor advisories sometimes claim "fixed" versions that were
  * never released; pinning them breaks resolution for stricter Maven builds. Candidates
- * whose metadata cannot be fetched are kept (best-effort, same as re-targeting).
+ * whose metadata cannot be fetched are kept (best-effort, same as re-targeting). When the
+ * bare release is unpublished but a `-jre`/`-android` build of it is (guava-style releases),
+ * the candidate is re-targeted to that build instead of skipped.
  */
 async function dropUnpublishedTargets(
   candidates: FixCandidate[],
@@ -1119,6 +1158,13 @@ async function dropUnpublishedTargets(
       publishedVersionCache.set(key, published);
     }
     if (published === false) {
+      const variant = await findPublishedBuildVariant(mavenProject, c.packageName, c.targetVersion, c.installedVersion);
+      if (variant) {
+        console.log(`  ~ retargeted: ${c.packageName} — advisory target ${c.targetVersion} is not published; using build variant ${variant}`);
+        c.targetVersion = variant;
+        kept.push(c);
+        continue;
+      }
       console.log(`  ~ skipped: ${c.packageName} — advisory target ${c.targetVersion} is not published in any project repository`);
       skipped.push(c);
       continue;
@@ -1191,6 +1237,12 @@ interface FixLoopContext {
   sessionUnresolvable: Set<string>;
   approvedExcludeCoords: Set<string>;
   excludeFailedCoords: Set<string>;
+  /** Coordinates the exclude gate refused (still required on the classpath or imported by source) — report points at --force-exclude. */
+  excludeRefusedCoords: Set<string>;
+  /** Apply-step notes (stale-pin cleanup, force overrides, skips) that are not vulnerability fixes; rendered in the report. */
+  applyNotes: string[];
+  /** Warnings already printed verbatim this pass, so later stages do not repeat them on the console. */
+  passLoggedWarnings: Set<string>;
   lastUnfixable: FixCandidate[];
   lastFamilyMigrations: FamilyMigrationReport[];
   lastHealthWarnings: string[];
@@ -1290,7 +1342,11 @@ async function runScanPass(ctx: FixLoopContext): Promise<ScanPassResult> {
     console.log("  Lockfile was not updated. Scan uses the lockfile, not the manifest.");
   }
 
-  for (const w of Array.from(new Set(result.warnings))) console.log(`  ${w}`);
+  ctx.passLoggedWarnings = new Set<string>();
+  for (const w of Array.from(new Set(result.warnings))) {
+    ctx.passLoggedWarnings.add(w);
+    console.log(`  ${w}`);
+  }
 
   if (result.packages.length === 0) {
     console.error("No packages scanned — ecosystem filter matched nothing or dependency resolution failed.");
@@ -1310,11 +1366,11 @@ function reportCleanExit(ctx: FixLoopContext): never {
   if (outputFormat === "json") {
     console.log(JSON.stringify({ status: "clean", applied: ctx.allApplied, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, skippedUnresolvable: ctx.allSkippedUnresolvable, rolledBackDowngrades: ctx.allRolledBackDowngrades, unverifiedDowngrades: ctx.unverifiedDowngrades }, null, 2));
   } else if (ctx.allSkippedUnresolvable.length > 0 || ctx.allRolledBackDowngrades.length > 0) {
-    printReport(planMarkdown({ fixable: [], unfixable: [], renames: [], downgrades: [] }, { applied: ctx.allApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable }));
+    printReport(planMarkdown({ fixable: [], unfixable: [], renames: [], downgrades: [] }, { applied: ctx.allApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable }));
     if (ctx.allSkippedUnresolvable.length > 0) logTone(`Remaining issues: ${ctx.allSkippedUnresolvable.length} fix(es) rolled back — target version not resolvable from project repositories.`, "33");
     if (ctx.allRolledBackDowngrades.length > 0) logTone(`Remaining issues: ${ctx.allRolledBackDowngrades.length} downgrade(s) rolled back — build failed after downgrade; original versions kept.`, "33");
   } else if (ctx.allApplied.length > 0) {
-    printReport(planMarkdown({ fixable: [], unfixable: [], renames: [], downgrades: [] }, { applied: ctx.allApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false }));
+    printReport(planMarkdown({ fixable: [], unfixable: [], renames: [], downgrades: [] }, { applied: ctx.allApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false }));
     logTone("All vulnerabilities fixed.", "32");
   } else {
     logTone("No vulnerabilities found.", "32");
@@ -1746,12 +1802,20 @@ async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCa
   if (sourceMigrationsForAppliedRenames(renamesForSourceMigrations(plan.renames)) && !allowSourceMigrations) {
     healthWarnings.push("Coordinate rename may break compile until source is updated — see Planned source migrations in dry-run, or pass --allow-source-migrations (requires --allow-renames).");
   }
-  for (const w of healthWarnings) logTone(`  ! ${w}`, "33");
+  // The scan feed already printed this pass's health warnings verbatim; only emphasize new ones.
+  for (const w of healthWarnings) {
+    if (!ctx.passLoggedWarnings.has(w)) logTone(`  ! ${w}`, "33");
+    ctx.passLoggedWarnings.add(w);
+  }
   ctx.lastHealthWarnings = healthWarnings;
   ctx.lastUnfixable = plan.unfixable;
   // Approved here; promoted to approvedExcludeCoords only after runApplyPass verifies every touched project wrote the exclusion.
-  const { approved: effectiveExcludes, warnings: excludeGateWarnings } = await filterByExcludeGate(plan.unfixable, ctx.projects, ctx.approvedExcludeCoords, ctx.excludeFailedCoords, scan.packages, forceExcludeCoords);
-  for (const w of excludeGateWarnings) logTone(`  ! ${w}`, "33");
+  const { approved: effectiveExcludes, warnings: excludeGateWarnings, refused } = await filterByExcludeGate(plan.unfixable, ctx.projects, ctx.approvedExcludeCoords, ctx.excludeFailedCoords, scan.packages, forceExcludeCoords);
+  for (const c of refused) ctx.excludeRefusedCoords.add(c);
+  for (const w of excludeGateWarnings) {
+    if (!ctx.passLoggedWarnings.has(w)) logTone(`  ! ${w}`, "33");
+    ctx.passLoggedWarnings.add(w);
+  }
   if (excludeGateWarnings.length > 0) ctx.lastHealthWarnings.push(...excludeGateWarnings);
 
   const { approved, skipped } = await filterByMajorGate(plan.fixable);
@@ -1790,14 +1854,16 @@ function handleNothingApproved(ctx: FixLoopContext, pass: PassPlan, findingCount
   }
   const showPlan = dryRun && (pass.plan.fixable.length > 0 || pass.plan.downgrades.length > 0 || pass.plan.renames.length > 0);
   if (showPlan) {
-    printReport(planMarkdown(pass.plan, { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: sourceMigrationsForAppliedRenames(renamesForSourceMigrations(pass.plan.renames)), excludeFailed: ctx.excludeFailedCoords }));
+    printReport(planMarkdown(pass.plan, { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: sourceMigrationsForAppliedRenames(renamesForSourceMigrations(pass.plan.renames)), excludeFailed: ctx.excludeFailedCoords }));
     process.exit(0);
   }
-  printReport(planMarkdown({ ...pass.plan, fixable: [] }, { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable, excludeFailed: ctx.excludeFailedCoords }));
+  printReport(planMarkdown({ ...pass.plan, fixable: [] }, { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable, excludeFailed: ctx.excludeFailedCoords }));
   logTone("Nothing to apply.", "33");
   if (pass.skippedMajors.length > 0) logTone(`  - ${pass.skippedMajors.length} major version change(s) skipped — approve at prompt, or use --allow-major`, "33");
   if (pass.skippedRenames.length > 0) logTone(`  - ${pass.skippedRenames.length} rename(s) skipped — approve at prompt, or use --allow-renames`, "33");
-  if (pass.plan.unfixable.length > 0) logTone(`  - ${pass.plan.unfixable.length} package(s) have no OSV fix version — use --exclude=group:artifact to ignore, or re-run with --apply-excludes to exclude them from the dependency graph`, "31");
+  if (pass.plan.unfixable.length > 0) logTone(applyExcludes
+    ? `  - ${pass.plan.unfixable.length} package(s) have no OSV fix version — use --exclude=group:artifact to ignore them (auto-exclusion already ran; refusals are in Health warnings)`
+    : `  - ${pass.plan.unfixable.length} package(s) have no OSV fix version — use --exclude=group:artifact to ignore, or re-run with --apply-excludes to exclude them from the dependency graph`, "31");
   if (applyExcludes && pass.plan.unfixable.length > 0 && !ctx.projects.some(isMavenLike)) logTone("  - exclusions need a Maven/Gradle manifest — nothing to apply", "33");
   process.exit(dryRun || !strictExit ? 0 : 1);
 }
@@ -2026,7 +2092,10 @@ function applyProjectBumps(project: ProjectInfo, batch: ApplyBatch, ctx: FixLoop
   const hasExcludes = isMavenLike(project) && excludes.length > 0;
   if (projectBumps.length === 0 && !hasExcludes && bomMap === null) return;
   const applyResult = applyManifestBumps(project, projectBumps, excludes, bomMap, protectedPins, batch.packages, alignedMemberOk);
-  for (const w of applyResult.warnings) console.log(`  [${project.label}] ${w}`);
+  for (const w of applyResult.warnings) {
+    console.log(`  [${project.label}] ${w}`);
+    if (!ctx.applyNotes.includes(w)) ctx.applyNotes.push(w);
+  }
   // Record applied bumps by method classification (direct + constrained are both written to disk)
   const recorded = new Set<string>();
   for (const c of batch.effectiveApproved) {
@@ -2198,14 +2267,14 @@ async function reportOrConfirmApply(ctx: FixLoopContext, pass: PassPlan, planned
       // Show what apply will actually execute (after unresolvable/unpublished drops), not the raw plan —
       // a raw candidate whose target is unpublished would otherwise appear as a phantom planned bump.
       { ...pass.plan, fixable: pass.effectiveApproved, renames: pass.effectiveRenames, downgrades: [] },
-      { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, remainingFindings: [], skippedRenames: dryRun ? [] : ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: plannedSourceMigrations, skippedSourceMigrations: plannedSourceMigrations !== null && !applySource && !allowSourceMigrations, excludeFailed: ctx.excludeFailedCoords },
+      { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, remainingFindings: [], skippedRenames: dryRun ? [] : ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: plannedSourceMigrations, skippedSourceMigrations: plannedSourceMigrations !== null && !applySource && !allowSourceMigrations, excludeFailed: ctx.excludeFailedCoords },
     ));
     process.exit(0);
   }
   if (!applyFlag && isTTY && ctx.iteration === 1) {
     printReport(planMarkdown(
       { ...pass.plan, fixable: pass.effectiveApproved, renames: pass.effectiveRenames, downgrades: [] },
-      { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: plannedSourceMigrations, skippedSourceMigrations: plannedSourceMigrations !== null && !applySource, excludeFailed: ctx.excludeFailedCoords },
+      { applied: ctx.allApplied, unfixableRemaining: ctx.lastUnfixable, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, remainingFindings: [], skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: plannedSourceMigrations, skippedSourceMigrations: plannedSourceMigrations !== null && !applySource, excludeFailed: ctx.excludeFailedCoords },
     ));
     const total = pass.effectiveApproved.length + pass.effectiveRenames.length + pass.effectiveExcludes.length;
     const proceed = await ask(`Apply ${total} change(s)? [y/N] `);
@@ -2462,7 +2531,7 @@ function reportFinal(ctx: FixLoopContext, finalFindings: Finding[]): never {
   const unfixableShown = ctx.lastUnfixable.filter(u => !ctx.approvedExcludeCoords.has(u.packageName));
   printReport(planMarkdown(
     { fixable: [], unfixable: unfixableShown, renames: [], downgrades: [] },
-    { applied: reportApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, remainingFindings: finalFindings.map(f => ({ packageName: f.packageName, installedVersion: f.installedVersion, id: f.id, aliases: f.aliases })), skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable, excludeFailed: ctx.excludeFailedCoords },
+    { applied: reportApplied, unfixableRemaining: unfixableShown, labels: ctx.labels, skippedMajors: ctx.allSkippedMajors, skippedUnpublished: ctx.allSkippedUnpublished, excludeRefused: ctx.excludeRefusedCoords, applyNotes: ctx.applyNotes, remainingFindings: finalFindings.map(f => ({ packageName: f.packageName, installedVersion: f.installedVersion, id: f.id, aliases: f.aliases })), skippedRenames: ctx.allSkippedRenames, healthWarnings: ctx.lastHealthWarnings, familyMigrations: ctx.lastFamilyMigrations, sourceMigrations: null, skippedSourceMigrations: false, skippedUnresolvable: ctx.allSkippedUnresolvable, excludeFailed: ctx.excludeFailedCoords },
   ));
   // The run reached a terminal state — crash recovery is over, so clean up backups on every
   // exit path; a leftover .bak would otherwise look like an unprocessed restore.
@@ -2515,6 +2584,9 @@ async function main() {
     sessionUnresolvable: new Set<string>(),
     approvedExcludeCoords: new Set<string>(),
     excludeFailedCoords: new Set<string>(),
+    excludeRefusedCoords: new Set<string>(),
+    applyNotes: [],
+    passLoggedWarnings: new Set<string>(),
     lastUnfixable: [],
     lastFamilyMigrations: [],
     allRolledBackDowngrades: [],

@@ -245,7 +245,7 @@ A package with no fixed version in OSV is reported, not bumped. The two ways out
 
 **Pre-release fixes.** An OSV `fixed` version that is itself a pre-release (for example `9.2.0.Beta1`) is unfixable the same way: never bumped. The Unfixable line names it (`no GA fix available; only pre-release X fixes this`). Accepting one is a manual edit, or an exclude.
 
-**Unpublished targets** (Maven/Gradle). When an advisory's fixed version is not published in any of the project's repositories (for example only `-jre`-suffixed variants exist), the bump is skipped and listed under `Skipped unpublished targets`; the vulnerability stays in Remaining until a usable release is available from the project's repositories.
+**Unpublished targets** (Maven/Gradle). When an advisory's fixed version is not published bare in any of the project's repositories, the tool first looks for that release's build variants (`-jre`, `-android` — guava publishes only variant builds) and re-targets to a published one, preferring the installed version's own variant line. Only when no usable release exists is the bump skipped and listed under `Skipped unpublished targets`; the vulnerability stays in Remaining until a usable release is available from the project's repositories.
 
 **Last-affected promotion** (Maven). When an advisory has no `fixed` version but an inclusive last-affected bound, `fix` targets the next published release after that bound. The last-affected version itself stays vulnerable and is never the target. Skipped with `--offline`.
 

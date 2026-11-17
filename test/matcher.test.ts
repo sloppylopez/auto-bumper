@@ -35,6 +35,18 @@ describe("compareMavenVersion", () => {
   it("handles SNAPSHOT qualifier", () => {
     expect(compareMavenVersion("1.0-SNAPSHOT", "1.0")).toBeLessThan(0);
   });
+
+  it("ranks -jre/-android build variants as GA-equivalent to the bare release", () => {
+    expect(compareMavenVersion("33.7.2-jre", "33.7.2")).toBe(0);
+    expect(compareMavenVersion("33.7.2-android", "33.7.2")).toBe(0);
+    expect(compareMavenVersion("33.7.2-jre", "33.7.2-android")).toBe(0);
+  });
+
+  it("keeps older build variants below the next release and above prior ones", () => {
+    expect(compareMavenVersion("33.7.1-jre", "33.7.2")).toBeLessThan(0);
+    expect(compareMavenVersion("33.7.2-jre", "33.8.0")).toBeLessThan(0);
+    expect(compareMavenVersion("33.7.2-jre", "33.7.1-android")).toBeGreaterThan(0);
+  });
 });
 
 // ─── Maven Range Matching ──────────────────────────────────
@@ -54,6 +66,11 @@ describe("matchesMavenRange", () => {
 
   it("matches exclusive-lower bound (1.0,2.0)", () => {
     expect(matchesMavenRange("1.5", "(1.0,2.0)")).toBe(true);
+  });
+
+  it("does not flag a build variant of the fixed release against an exclusive upper bound", () => {
+    expect(matchesMavenRange("33.7.2-jre", "[0,33.7.2)")).toBe(false);
+    expect(matchesMavenRange("33.7.1-jre", "[0,33.7.2)")).toBe(true);
   });
 });
 

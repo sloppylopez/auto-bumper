@@ -104,6 +104,18 @@ function qualifierSuffix(version: string): string {
 }
 
 /**
+ * Build-variant candidates for a target version that is not published bare (guava-style
+ * releases ship as `-jre`/`-android` only), in preference order: the installed version's
+ * own variant first so a -jre line stays on -jre, then the other. Pure — unit-testable.
+ */
+export function buildVariantCandidates(targetVersion: string, installedVersion?: string): string[] {
+  const suffix = qualifierSuffix(installedVersion ?? "");
+  const order = (suffix === "jre" || suffix === "android") ? [suffix] : [];
+  for (const s of ["jre", "android"]) if (!order.includes(s)) order.push(s);
+  return order.map(s => `${targetVersion}-${s}`);
+}
+
+/**
  * Newest non-prerelease Maven release strictly newer than `currentVersion`
  * (Maven version ordering), or null when the newest available is not newer
  * (or there are no versions). Ties on numeric equality (e.g. 33.7.2-jre vs

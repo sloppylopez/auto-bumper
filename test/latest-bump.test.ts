@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, mock } from "bun:test";
-import { extractMetadataVersions, latestReleaseVersion } from "../src/lib/repo-metadata.ts";
+import { buildVariantCandidates, extractMetadataVersions, latestReleaseVersion } from "../src/lib/repo-metadata.ts";
 import { parsePomXmlDirect } from "../src/lib/parse-lockfile.ts";
 import { compareMavenVersion } from "../src/lib/matcher.ts";
 
@@ -72,7 +72,7 @@ describe("latestReleaseVersion", () => {
   });
 
   it("keeps the qualifier suffix matching current on numeric ties", () => {
-    // 33.7.2-android and 33.7.2-jre compare equal (unknown qualifiers); -jre wins for a -jre install.
+    // 33.7.2-android and 33.7.2-jre compare equal (GA build variants); -jre wins for a -jre install.
     expect(latestReleaseVersion(["33.7.2-android", "33.7.2-jre"], "33.6.0-jre")).toBe("33.7.2-jre");
   });
 
@@ -84,6 +84,18 @@ describe("latestReleaseVersion", () => {
   it("excludes Java build qualifiers (-bNN)", () => {
     expect(latestReleaseVersion(["1.0.0", "1.1.0-b02"], "1.0.0")).toBeNull();
     expect(latestReleaseVersion(["1.0.0", "1.1.0-b02", "1.2.0"], "1.0.0")).toBe("1.2.0");
+  });
+});
+
+describe("buildVariantCandidates", () => {
+  it("prefers the installed version's own variant line", () => {
+    expect(buildVariantCandidates("33.7.2", "33.5.0-jre")).toEqual(["33.7.2-jre", "33.7.2-android"]);
+    expect(buildVariantCandidates("33.7.2", "33.5.0-android")).toEqual(["33.7.2-android", "33.7.2-jre"]);
+  });
+
+  it("defaults to jre-first when the installed version has no known variant", () => {
+    expect(buildVariantCandidates("33.7.2", "33.5.0")).toEqual(["33.7.2-jre", "33.7.2-android"]);
+    expect(buildVariantCandidates("33.7.2")).toEqual(["33.7.2-jre", "33.7.2-android"]);
   });
 });
 

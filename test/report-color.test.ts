@@ -9,11 +9,15 @@ import {
 const REPORT = [
   "# Auto-Bumper Maven Fix Report",
   "",
-  "Unfixable 1 · Rolled back 2 · Skipped unpublished 1 · Applied 3 · Planned 4",
+  "Unfixable 1 · Rolled back 2 · Skipped unpublished 1 · Applied 3 · Apply notes 1 · Planned 4",
   "",
   "## Applied (3)",
   "",
   "- demo:lib: 1.0.0 -> 1.2.0 (direct) [GHSA-1]",
+  "",
+  "## Apply notes (1)",
+  "",
+  "- removed stale managed pin demo:old@1.0 — the project's own resolutionStrategy.force already pins it at 1.2",
   "",
   "## Planned bumps (1)",
   "",
@@ -51,6 +55,7 @@ describe("colorizeFixReport", () => {
     expect(painted).toContain("\u001b[1;33m## Skipped — target not resolvable (2)\u001b[0m");
     expect(painted).toContain("\u001b[1;33m## Skipped unpublished targets (1)\u001b[0m");
     expect(painted).toContain("\u001b[1;32m## Applied (3)\u001b[0m");
+    expect(painted).toContain("\u001b[1;33m## Apply notes (1)\u001b[0m");
     expect(painted).toContain("\u001b[1;36m## Planned bumps (1)\u001b[0m");
     expect(painted).toContain("\u001b[1m# Auto-Bumper Maven Fix Report\u001b[0m");
   });
@@ -67,6 +72,7 @@ describe("colorizeFixReport", () => {
     expect(painted).toContain("\u001b[33mRolled back 2\u001b[0m");
     expect(painted).toContain("\u001b[33mSkipped unpublished 1\u001b[0m");
     expect(painted).toContain("\u001b[32mApplied 3\u001b[0m");
+    expect(painted).toContain("\u001b[33mApply notes 1\u001b[0m");
     expect(painted).toContain("\u001b[36mPlanned 4\u001b[0m");
   });
 });

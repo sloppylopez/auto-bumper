@@ -547,6 +547,11 @@ const MAVEN_QUALIFIERS: Record<string, number> = {
   ga: 0,
   final: 0,
   release: 0,
+  // Build-variant suffixes of a GA release (guava ships 33.7.2 as -jre/-android only).
+  // They are the release itself for their platform, not pre-releases of it — ranking them
+  // below the bare version flags installed variants of the fixed release as vulnerable.
+  jre: 0,
+  android: 0,
   sp: 1,
 };
 
