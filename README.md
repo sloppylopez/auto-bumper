@@ -122,20 +122,13 @@
 
 > ### ⚡ The one command that does it all
 >
-> Don't feel like reading the rest? One command scans the project (npm, Rust, Python, Java) and applies every fix it can, with no prompts:
->
-> - Patch and minor bumps
-> - Major upgrades
-> - Dependency renames (for example Jackson `com.fasterxml.jackson` → `tools.jackson`)
-> - Matching source-code import migrations
-> - Downgrades, when that is the only GA escape
-> - Excludes, for a package with no fix
+> Don't feel like reading the rest? This single command scans your project (all ecosystems — npm, Rust, Python, Java) and **applies every fix it can make**: patch/minor bumps, **major** version upgrades, dependency **renames** (e.g. Jackson `com.fasterxml.jackson` → `tools.jackson`), matching **source-code import migrations**, **downgrades** when that is the only GA escape, and **excludes** for packages with no fix. Fully non-interactive — no prompts:
 >
 > ```bash
-> bunx --package @elephantseed/auto-bumper fix -- ./my-project --yes
+> bunx --package @elephantseed/auto-bumper fix -- ./my-project --apply --allow-major --allow-renames --allow-source-migrations --allow-downgrades -y
 > ```
 >
-> `--yes` (short form `-y`) is `--apply --allow-major --allow-renames --allow-source-migrations --allow-downgrades --apply-excludes`. It does not pass `--force-exclude` (those stay refused when other packages still need the library) or `--latest`. `--dry-run` still only prints the plan.
+> Written out in full so every consent is visible at a glance — `-y` alone sets all of these (plus `--apply-excludes`). The command never passes `--force-exclude` (those stay refused when other packages still need the library) or `--latest`. `--dry-run` still only prints the plan.
 >
 > Each edited file gets a `.auto-bumper-bak` backup first — review with `git diff` afterwards.
 
