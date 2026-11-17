@@ -6,7 +6,7 @@
 const RESET = "\u001b[0m";
 
 const STATUS_LABEL =
-  "Unfixable|Remaining|Rolled back|Skipped major|Skipped renames|Warnings|Applied|Planned|Families";
+  "Unfixable|Remaining|Rolled back|Skipped major|Skipped renames|Skipped unpublished|Warnings|Applied|Planned|Families";
 const STATUS_PART = new RegExp(String.raw`^(?:${STATUS_LABEL}) \d+$`);
 
 const STATUS_CODE: Record<string, string> = {
@@ -15,6 +15,7 @@ const STATUS_CODE: Record<string, string> = {
   "Rolled back": "33",
   "Skipped major": "33",
   "Skipped renames": "33",
+  "Skipped unpublished": "33",
   Warnings: "33",
   Applied: "32",
   Planned: "36",
@@ -33,7 +34,8 @@ const SECTIONS: SectionTone[] = [
     match: h =>
       h.startsWith("## Skipped — target not resolvable")
       || h.startsWith("## Skipped major")
-      || h.startsWith("## Skipped renames"),
+      || h.startsWith("## Skipped renames")
+      || h.startsWith("## Skipped unpublished"),
     code: "33",
   },
   { match: h => h.startsWith("## Health warnings"), code: "33" },

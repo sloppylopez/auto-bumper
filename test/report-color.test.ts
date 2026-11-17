@@ -9,7 +9,7 @@ import {
 const REPORT = [
   "# Auto-Bumper Maven Fix Report",
   "",
-  "Unfixable 1 · Rolled back 2 · Applied 3 · Planned 4",
+  "Unfixable 1 · Rolled back 2 · Skipped unpublished 1 · Applied 3 · Planned 4",
   "",
   "## Applied (3)",
   "",
@@ -23,6 +23,10 @@ const REPORT = [
   "## Skipped — target not resolvable (2)",
   "",
   "- demo:core: rolled back 1.0 -> 2.0 — version 2.0 not found in project repositories",
+  "",
+  "## Skipped unpublished targets (1)",
+  "",
+  "- com.example:lib: 33.7.2-jre -> 33.7.2 (advisory target not published in any project repository)",
   "",
   "## Unfixable (1)",
   "",
@@ -45,6 +49,7 @@ describe("colorizeFixReport", () => {
     expect(painted).toContain("\u001b[1;31m## Unfixable (1)\u001b[0m");
     expect(painted).toContain("\u001b[1;31m## Remaining vulnerabilities (1)\u001b[0m");
     expect(painted).toContain("\u001b[1;33m## Skipped — target not resolvable (2)\u001b[0m");
+    expect(painted).toContain("\u001b[1;33m## Skipped unpublished targets (1)\u001b[0m");
     expect(painted).toContain("\u001b[1;32m## Applied (3)\u001b[0m");
     expect(painted).toContain("\u001b[1;36m## Planned bumps (1)\u001b[0m");
     expect(painted).toContain("\u001b[1m# Auto-Bumper Maven Fix Report\u001b[0m");
@@ -60,6 +65,7 @@ describe("colorizeFixReport", () => {
     const painted = colorizeFixReport(REPORT, true);
     expect(painted).toContain("\u001b[31mUnfixable 1\u001b[0m");
     expect(painted).toContain("\u001b[33mRolled back 2\u001b[0m");
+    expect(painted).toContain("\u001b[33mSkipped unpublished 1\u001b[0m");
     expect(painted).toContain("\u001b[32mApplied 3\u001b[0m");
     expect(painted).toContain("\u001b[36mPlanned 4\u001b[0m");
   });
