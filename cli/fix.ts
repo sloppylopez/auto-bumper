@@ -1015,7 +1015,9 @@ async function attachBomPomExposures(
       if (p.manifestPath !== manifestPath || !p.configurations?.includes("runtimeClasspath")) continue;
       runtimePackages.set(p.name, p.version);
     }
-    const exposures = findBomPomExposures(deepBom, advisories, declaredCoords, runtimePackages);
+    const exposures = await findBomPomExposures(deepBom, advisories, declaredCoords, runtimePackages, (done, total) => {
+      onProgress?.(`published POM ${done}/${total}`);
+    });
     if (exposures.findings.length > 0 && outputFormat !== "json") {
       for (const f of exposures.findings) console.log(`  ~ published-POM exposure: ${f.packageName} — BOM-managed ${f.installedVersion} is vulnerable; local classpath resolves the safe version`);
     }
@@ -2552,8 +2554,16 @@ async function runFinalScan(ctx: FixLoopContext): Promise<{ findings: Finding[];
     }
     if (result.incomplete) ctx.incompleteScan = true;
   }
-  // The final report must include published-POM blind-spot findings even when the local scan is clean.
-  await attachBomPomExposures(ctx.projects, findings, packages, advisories);
+  // The scan line above is the last thing a person sees. This check can sit on the CPU for a long
+  // time, so keep a live line up until the report itself prints.
+  const reportSpinner = defaultSpinnerFactory("Preparing the final report…").start();
+  try {
+    await attachBomPomExposures(ctx.projects, findings, packages, advisories, text => {
+      reportSpinner.text = `Preparing the final report… ${text}`;
+    });
+  } finally {
+    reportSpinner.stop();
+  }
   if (ctx.lockUnsynced) {
     console.log("  Lockfile was not updated. Final check uses the lockfile, not the manifest.");
     return { findings, packages, unresolved };

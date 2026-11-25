@@ -28,21 +28,40 @@ export interface BomPomExposures {
 
 /**
  * Cross-reference a deep BOM managed map against advisories and the project's runtime classpath.
- * Pure — unit-testable. `declaredCoords` is the set of "group:artifact" coordinates declared in
+ * Unit-testable. `declaredCoords` is the set of "group:artifact" coordinates declared in
  * the build file (user or auto-bumper); declared packages reach the published POM at their own
  * versions, so they are not exposed through the BOM pin.
  */
-export function findBomPomExposures(
+export async function findBomPomExposures(
   deepBom: ReadonlyMap<string, string>,
   advisories: readonly AdvisoryEntry[],
   declaredCoords: ReadonlySet<string>,
   runtimePackages: ReadonlyMap<string, string>,
-): BomPomExposures {
+  onProgress?: (done: number, total: number) => void,
+): Promise<BomPomExposures> {
   const findings: Finding[] = [];
   const floors = new Map<string, string>();
   const seen = new Set<string>();
+  const total = advisories.length;
+  // About 40 text updates across the list. The loop also yields so a live hourglass can flip;
+  // a tight scan otherwise holds the thread and the last line looks frozen.
+  const noteStep = Math.max(1, Math.ceil(total / 40));
+  let sinceYield = 0;
 
-  for (const advisory of advisories) {
+  const note = (done: number) => {
+    if (!onProgress) return;
+    if (done !== total && done % noteStep !== 0) return;
+    onProgress(done, total);
+  };
+  const breathe = async (done: number) => {
+    note(done);
+    sinceYield = 0;
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+
+  for (let i = 0; i < advisories.length; i++) {
+    const advisory = advisories[i]!;
+    let slow = false;
     for (const affected of advisory.affected ?? []) {
       const pkgName = affected.package?.name;
       if (!pkgName || !pkgName.includes(":")) continue; // maven coordinates only
@@ -50,6 +69,7 @@ export function findBomPomExposures(
 
       const bomVersion = deepBom.get(pkgName);
       if (!bomVersion) continue;
+      slow = true;
       if (!isVersionAffectedByAdvisories(pkgName, bomVersion, "maven", advisories)) continue;
       if (declaredCoords.has(pkgName)) continue; // declared → reaches the POM at its own version
 
@@ -74,7 +94,10 @@ export function findBomPomExposures(
         if (!prev || compareMavenVersion(localVersion, prev) > 0) floors.set(pkgName, localVersion);
       }
     }
+    sinceYield++;
+    if (slow || sinceYield >= 200) await breathe(i + 1);
   }
+  note(total);
 
   return { findings, floors };
 }
