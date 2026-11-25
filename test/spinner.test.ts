@@ -108,6 +108,41 @@ describe("hourglass", () => {
     expect(lines).toEqual(["\u23f3 wait"]);
   });
 
+  test("a narrow terminal stays one line", () => {
+    delete process.env.NO_COLOR;
+    delete process.env.FORCE_COLOR;
+    delete process.env.TERM;
+    stdout.isTTY = true;
+    const sized = stdout as NodeJS.WriteStream & { columns?: number; _refreshSize?: () => void };
+    const savedCols = sized.columns;
+    const savedRefresh = sized._refreshSize;
+    sized.columns = 34;
+    sized._refreshSize = () => {};
+    const chunks = capture();
+    const origInterval = globalThis.setInterval;
+    const origClear = globalThis.clearInterval;
+    globalThis.setInterval = (() => 1 as unknown as ReturnType<typeof setInterval>) as typeof setInterval;
+    globalThis.clearInterval = (() => {}) as typeof clearInterval;
+    try {
+      const spinner = createSpinner("Resolving Gradle dependency tree...").start();
+      const painted = chunks.join("");
+      const open = "\u001b[?7l\r\u001b[K";
+      const close = "\u001b[?7h";
+      expect(painted.startsWith(open)).toBe(true);
+      expect(painted.endsWith(close)).toBe(true);
+      const body = painted.slice(open.length, painted.length - close.length);
+      expect(Bun.stringWidth(body)).toBeLessThanOrEqual(33);
+      expect(body).not.toContain("tree...");
+      expect(painted).not.toContain("\n");
+      spinner.stop();
+    } finally {
+      sized.columns = savedCols;
+      sized._refreshSize = savedRefresh;
+      globalThis.setInterval = origInterval;
+      globalThis.clearInterval = origClear;
+    }
+  });
+
   test("NO_COLOR still flips on a terminal", () => {
     process.env.NO_COLOR = "1";
     delete process.env.FORCE_COLOR;

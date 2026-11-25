@@ -19,6 +19,34 @@ function hourglassFlips(): boolean {
   return Boolean(process.stdout.isTTY);
 }
 
+type SizedStdout = NodeJS.WriteStream & { _refreshSize?: () => void };
+
+function terminalColumns(): number | undefined {
+  const stdout = process.stdout as SizedStdout;
+  try {
+    stdout._refreshSize?.();
+  } catch {
+    // A stale width still beats a wrap.
+  }
+  const cols = stdout.columns;
+  return typeof cols === "number" && cols > 0 ? cols : undefined;
+}
+
+/** One column short of the edge, so the next CR stays on this row. */
+function fitLine(line: string, cols: number): string {
+  const max = Math.max(cols - 1, 1);
+  if (Bun.stringWidth(line) <= max) return line;
+  let out = "";
+  let used = 0;
+  for (const ch of line) {
+    const w = Bun.stringWidth(ch);
+    if (used + w > max) break;
+    out += ch;
+    used += w;
+  }
+  return out;
+}
+
 /** Progress/success lines go to stdout; warnings and failures go to stderr, so red (stderr) stays reserved for real problems. */
 class EmojiStatus implements Spinner {
   private label: string;
@@ -99,10 +127,13 @@ class EmojiStatus implements Spinner {
 
   private paintFrame(): void {
     const mark = HOURGLASS[this.frame] ?? HOURGLASS[0];
-    // Erase to end of line so a shorter label, or a narrower glyph, does not leave crumbs.
-    process.stdout.write(`\r\u001b[K${mark} ${this.label}`);
+    let line = `${mark} ${this.label}`;
+    const cols = terminalColumns();
+    if (cols !== undefined) line = fitLine(line, cols);
+    // Wrap off for this write. A full row makes the next CR land on the next row.
+    process.stdout.write(`\u001b[?7l\r\u001b[K${line}\u001b[?7h`);
     this.live = true;
-    this.last = `${mark} ${this.label}`;
+    this.last = line;
   }
 
   /** End the live line so the next status, or any other log, starts on its own line. */
