@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AUTO_DEPENDER_GRADLE_MARKER_BEGIN, AUTO_DEPENDER_GRADLE_MARKER_END, GRADLE_MARKER_BEGIN, GRADLE_MARKER_END } from "../src/lib/brand.ts";
-import { applyBumps, applyRenames, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, normalizeManagedDeclLines, parseUserForces, predictAlignedChecks, readDeclaredVersion, removeManagedPin, upsertPublishedPomDecls, usesMavenPublish } from "../src/lib/gradle-editor.ts";
+import { applyBumps, applyRenames, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, normalizeManagedDeclLines, parseUserForces, predictAlignedChecks, readDeclaredVersion, relinkManagedConstraintVersions, removeManagedPin, upsertPublishedPomDecls, usesMavenPublish } from "../src/lib/gradle-editor.ts";
 
 function withTempGradle(content: string, run: (filePath: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-bumper-gradle-"));
@@ -1849,6 +1849,65 @@ describe("upsertPublishedPomDecls", () => {
     expect(out).toBe(expected);
   });
 
+  it("inserts implementation lines before the testImplementation section and keeps its comment", () => {
+    const content = [
+      'def slf4j_version = "2.0.16"',
+      "",
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:' + slf4j_version",
+      "",
+      "    // Snapshot testing",
+      "    testImplementation(",
+      '            "io.github.origin-energy:java-snapshot-testing-junit5:${jackson_snapshot}"',
+      "    ),",
+      "}",
+      "",
+    ].join("\n");
+    const { content: out, declared } = upsertPublishedPomDecls(content, PINS, RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"]);
+    const expected = [
+      'def slf4j_version = "2.0.16"',
+      'def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      'def coreJacksonCoreVersion = "3.1.8" // auto-bumper',
+      "",
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:' + slf4j_version",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      '    implementation("tools.jackson.core:jackson-core:${coreJacksonCoreVersion}") // auto-bumper',
+      "",
+      "    // Snapshot testing",
+      "    testImplementation(",
+      '            "io.github.origin-energy:java-snapshot-testing-junit5:${jackson_snapshot}"',
+      "    ),",
+      "}",
+      "",
+    ].join("\n");
+    expect(out).toBe(expected);
+  });
+
+  it("inserts the implementation pair before the first test configuration", () => {
+    const content = [
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+      "    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'",
+      "    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'",
+      "}",
+      "",
+    ].join("\n");
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, false);
+    const expected = [
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+      '    def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'",
+      "    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'",
+      "}",
+      "",
+    ].join("\n");
+    expect(out).toBe(expected);
+  });
+
   it("re-bump finds the managed def in the top-level version block, not just above the impl", () => {
     const content = [
       'def jacksonCoreVersion = "2.22.4" // auto-bumper',
@@ -2194,5 +2253,215 @@ describe("upsertPublishedPomDecls", () => {
         expect(content).not.toContain("// auto-bumper\n");
       },
     );
+  });
+});
+
+describe("relinkManagedConstraintVersions", () => {
+  const bump = {
+    packageName: "org.springframework:spring-aop",
+    targetVersion: "7.0.11",
+    because: ["family alignment with spring-framework"],
+  };
+  const classpath = [{ name: "org.springframework:spring-aop", version: "6.2.11", configurations: ["runtimeClasspath"] as const }];
+  const linked = 'implementation("org.springframework:spring-aop:${springAopVersion}") { because \'family alignment with spring-framework\' }';
+
+  function publishingBuild(versionBlock: boolean): string {
+    return [
+      "plugins {",
+      "    id 'java-library'",
+      "    id 'maven-publish'",
+      "}",
+      "",
+      ...(versionBlock ? ['def slf4j_version = "2.0.16"', ""] : []),
+      "dependencies {",
+      versionBlock
+        ? "    implementation 'org.slf4j:slf4j-api:' + slf4j_version"
+        : "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+      "}",
+      "",
+    ].join("\n");
+  }
+
+  it("points a same-version family-alignment constraint at the top-level variable", () => {
+    withTempGradle(publishingBuild(true), filePath => {
+      applyBumps(filePath, [bump], [], null, undefined, classpath);
+      const content = readGradle(filePath);
+      expect(content).toContain('def springAopVersion = "7.0.11" // auto-bumper');
+      expect(content).toContain(linked);
+      expect(content).not.toContain("spring-aop:7.0.11");
+      // The first rewrite of a new block drops the blank line the initial insert left.
+      // The apply after that is a no-op: resolve, render, relink, same text.
+      applyBumps(filePath, [bump], [], null, undefined, classpath);
+      const settled = readGradle(filePath);
+      expect(settled).toContain(linked);
+      applyBumps(filePath, [bump], [], null, undefined, classpath);
+      expect(readGradle(filePath)).toBe(settled);
+    });
+  });
+
+  it("leaves the constraint literal when the version def is nested in dependencies", () => {
+    withTempGradle(publishingBuild(false), filePath => {
+      applyBumps(filePath, [bump], [], null, undefined, classpath);
+      const content = readGradle(filePath);
+      expect(content).toContain('    def springAopVersion = "7.0.11" // auto-bumper');
+      expect(content).toContain("implementation('org.springframework:spring-aop:7.0.11') { because 'family alignment with spring-framework' }");
+      expect(content).not.toContain(linked);
+    });
+  });
+
+  it("keeps a literal when the pin version differs from the variable", () => {
+    const content = [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      'implementation("org.springframework:spring-aop:${springAopVersion}") // auto-bumper',
+      "",
+      GRADLE_MARKER_BEGIN,
+      "dependencies {",
+      "    constraints {",
+      "        implementation('org.springframework:spring-aop:7.0.12') { because 'family alignment with spring-framework' }",
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    expect(relinkManagedConstraintVersions(content)).toBe(content);
+  });
+
+  it("compares a ${name} or $name constraint as the column-0 def value", () => {
+    const block = (version: string) => [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      "",
+      GRADLE_MARKER_BEGIN,
+      "dependencies {",
+      "    constraints {",
+      `        implementation("org.springframework:spring-aop:${version}") { because 'family alignment with spring-framework' }`,
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    const bom = new Map([["org.springframework:spring-aop", "7.0.11"]]);
+    const expected = [{ packageName: "org.springframework:spring-aop", version: "7.0.11", bomVersion: "7.0.11" }];
+    expect(findStaleManagedPins(block("${springAopVersion}"), bom)).toEqual(expected);
+    expect(findStaleManagedPins(block("$springAopVersion"), bom)).toEqual(expected);
+  });
+
+  it("a higher target still wins over a constraint that references the variable", () => {
+    const build = [
+      "plugins {",
+      "    id 'java-library'",
+      "    id 'maven-publish'",
+      "}",
+      "",
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      "",
+      "dependencies {",
+      '    implementation("org.springframework:spring-aop:${springAopVersion}") // auto-bumper',
+      "}",
+      "",
+      GRADLE_MARKER_BEGIN,
+      "dependencies {",
+      "    constraints {",
+      `        ${linked}`,
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    withTempGradle(build, filePath => {
+      applyBumps(filePath, [{ ...bump, targetVersion: "7.0.12" }], [], null, undefined, classpath);
+      const content = readGradle(filePath);
+      expect(content).toContain('def springAopVersion = "7.0.12" // auto-bumper');
+      expect(content).toContain(linked);
+      expect(content).not.toContain("7.0.11");
+    });
+  });
+
+  it("removeManagedPin keeps a sibling constraint on its version variable", () => {
+    const build = [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      'implementation("org.springframework:spring-aop:${springAopVersion}") // auto-bumper',
+      "",
+      GRADLE_MARKER_BEGIN,
+      "dependencies {",
+      "    constraints {",
+      `        ${linked}`,
+      "        implementation('com.example:other:1.0.0') { because 'CVE' }",
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    withTempGradle(build, filePath => {
+      expect(removeManagedPin(filePath, "com.example:other")).toBe(true);
+      const content = readGradle(filePath);
+      expect(content).not.toContain("com.example:other");
+      expect(content).toContain(linked);
+    });
+  });
+
+  it("points same-version force lines at the top-level variable and leaves the rest literal", () => {
+    const content = [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      'def springAspectsVersion = "7.0.11" // auto-bumper',
+      'implementation("org.springframework:spring-aop:${springAopVersion}") // auto-bumper',
+      'implementation("org.springframework:spring-aspects:${springAspectsVersion}") // auto-bumper',
+      "",
+      GRADLE_MARKER_BEGIN,
+      "configurations.all {",
+      "    resolutionStrategy {",
+      "        force 'org.postgresql:postgresql:42.7.15'",
+      "        force 'org.springframework:spring-aop:7.0.11'",
+      "        force 'org.springframework:spring-aspects:7.0.11'",
+      "        force 'org.springframework:spring-aop:7.0.12'",
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    const out = relinkManagedConstraintVersions(content);
+    expect(out).toContain('force "org.springframework:spring-aop:${springAopVersion}"');
+    expect(out).toContain('force "org.springframework:spring-aspects:${springAspectsVersion}"');
+    expect(out).toContain("force 'org.postgresql:postgresql:42.7.15'");
+    expect(out).toContain("force 'org.springframework:spring-aop:7.0.12'");
+  });
+
+  it("compares a force ${name} as the column-0 def value", () => {
+    const content = [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      GRADLE_MARKER_BEGIN,
+      "configurations.all {",
+      "    resolutionStrategy {",
+      '        force "org.springframework:spring-aop:${springAopVersion}"',
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    expect(findStaleManagedPins(content, new Map([["org.springframework:spring-aop", "7.0.11"]]))).toEqual([
+      { packageName: "org.springframework:spring-aop", version: "7.0.11", bomVersion: "7.0.11" },
+    ]);
+  });
+
+  it("removeManagedPin keeps a sibling force on its version variable", () => {
+    const build = [
+      'def springAopVersion = "7.0.11" // auto-bumper',
+      'implementation("org.springframework:spring-aop:${springAopVersion}") // auto-bumper',
+      "",
+      GRADLE_MARKER_BEGIN,
+      "configurations.all {",
+      "    resolutionStrategy {",
+      '        force "org.springframework:spring-aop:${springAopVersion}"',
+      "        force 'com.example:other:1.0.0'",
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+      "",
+    ].join("\n");
+    withTempGradle(build, filePath => {
+      expect(removeManagedPin(filePath, "com.example:other")).toBe(true);
+      const content = readGradle(filePath);
+      expect(content).not.toContain("com.example:other");
+      expect(content).toContain('force "org.springframework:spring-aop:${springAopVersion}"');
+    });
   });
 });

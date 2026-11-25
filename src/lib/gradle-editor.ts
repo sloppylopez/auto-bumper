@@ -351,8 +351,10 @@ function updateManagedBlock(
   const { begin, end, endLen } = found;
   const block = content.slice(begin, end + endLen);
   const entries = parseExistingConstraints(block);
+  resolveConstraintEntries(entries, content);
   const excludeSet = parseExistingExcludes(block);
   const forceMap = parseExistingForces(block);
+  resolveForceMap(forceMap, content);
   const dmPinMap = new Map([...parseExistingDmPins(block)].map(([pkg, v]) => [pkg, { version: v, because: "" }]));
   const freeText = remapFreeTextKeys(parseBlockFreeText(block), renames);
   for (const rename of renames) {
@@ -370,7 +372,7 @@ function updateManagedBlock(
   const before = collapseTrailingNewlines(content.slice(0, begin));
   const after = content.slice(end + endLen).replace(/^\n+/, "\n");
   const newBlock = renderManagedBlock(entries, excludeSet, forceMap, kotlin, pruneFreeText(freeText, entries, excludeSet, forceMap, dmPinMap), dmPinMap);
-  return `${before}${newBlock}${after}`;
+  return relinkManagedConstraintVersions(`${before}${newBlock}${after}`);
 }
 
 /** Move a force pin from an old coordinate to its rename target, keeping the higher version. */
@@ -488,6 +490,114 @@ function parseExistingConstraints(block: string): Map<string, { version: string;
 function parseBecauseClause(suffix: string): string {
   const m = /^\s*\{\s*because\s+(["'])([^"']*)\1\s*\}/.exec(suffix);
   return m ? m[2] : "";
+}
+
+/** Column-0 `def`/`val name = "version"`. A nested def is not visible from the managed block. */
+function column0DefValue(content: string, name: string): string | null {
+  const defRe = new RegExp(
+    String.raw`^(?:def|val)\s+${escapeRegex(name)}\s*=\s*(["'])([^"'\n]*)\1[ \t]*(?://[^\n]*)?\r?$`,
+    "m",
+  );
+  return defRe.exec(content)?.[2] ?? null;
+}
+
+/** `${name}` / `$name` becomes the column-0 def's literal. An unresolved token is left as written. */
+function resolveConstraintVersion(version: string, content: string): string {
+  const ref = /^\$\{(\w+)\}$|^\$(\w+)$/.exec(version);
+  if (!ref) return version;
+  return column0DefValue(content, ref[1] ?? ref[2]!) ?? version;
+}
+
+/** Resolve version-variable tokens in parsed constraints so later compares see the literal. */
+function resolveConstraintEntries(
+  entries: Map<string, { version: string; because: string }>,
+  content: string,
+): void {
+  for (const [pkg, e] of entries) {
+    const resolved = resolveConstraintVersion(e.version, content);
+    if (resolved !== e.version) entries.set(pkg, { version: resolved, because: e.because });
+  }
+}
+
+/** Resolve version-variable tokens in parsed forces so later compares see the literal. */
+function resolveForceMap(forces: Map<string, string>, content: string): void {
+  for (const [pkg, version] of forces) {
+    const resolved = resolveConstraintVersion(version, content);
+    if (resolved !== version) forces.set(pkg, resolved);
+  }
+}
+
+/**
+ * Auto-bumper direct lines `implementation("g:a:${name}") // auto-bumper` whose variable is a
+ * column-0 def. The managed block is masked, so a constraint that already uses the variable
+ * is not itself a binding.
+ */
+function collectPublishedVersionVars(content: string): Map<string, { name: string; version: string }> {
+  const masked = maskManagedRegions(content);
+  const implRe = /^\s*implementation\(\s*(["'])([^"'\s]+):([^"'\s]+):\$\{(\w+)\}\1\s*\)[ \t]*\/\/[ \t]*auto-bumper[^\n]*$/gm;
+  const out = new Map<string, { name: string; version: string }>();
+  for (const m of masked.matchAll(implRe)) {
+    const name = m[4]!;
+    const version = column0DefValue(content, name);
+    if (version === null) continue;
+    out.set(`${m[2]}:${m[3]}`, { name, version });
+  }
+  return out;
+}
+
+/** Rewrite one constraint line to `"g:a:${name}"` when the literal matches the bound variable. */
+function relinkConstraintLine(line: string, vars: Map<string, { name: string; version: string }>): string {
+  const m = /^(\s*)implementation\((["'])([^"']+)\2\)(.*)$/.exec(line);
+  if (!m) return line;
+  const coord = m[3]!;
+  const i1 = coord.indexOf(":");
+  const i2 = i1 > 0 ? coord.indexOf(":", i1 + 1) : -1;
+  if (i1 <= 0 || i2 <= i1 + 1) return line;
+  const pkg = coord.slice(0, i2);
+  const version = coord.slice(i2 + 1);
+  const binding = vars.get(pkg);
+  if (!binding) return line;
+  const ref = `\${${binding.name}}`;
+  if (version !== binding.version && version !== ref && version !== `$${binding.name}`) return line;
+  if ((version === ref || version === `$${binding.name}`) && m[2] === '"') return line;
+  return `${m[1]}implementation("${pkg}:${ref}")${m[4]}`;
+}
+
+/** `force 'g:a:v'` / `force("g:a:v")` -> double-quoted `${name}` when the literal matches. */
+function relinkForceLine(line: string, vars: Map<string, { name: string; version: string }>): string {
+  const m = /^(\s*)force(\s*\(\s*|\s+)(["'])([^"']+)\3(\s*\))?(.*)$/.exec(line);
+  if (!m) return line;
+  const coord = m[4]!;
+  const i1 = coord.indexOf(":");
+  const i2 = i1 > 0 ? coord.indexOf(":", i1 + 1) : -1;
+  if (i1 <= 0 || i2 <= i1 + 1) return line;
+  const pkg = coord.slice(0, i2);
+  const version = coord.slice(i2 + 1);
+  const binding = vars.get(pkg);
+  if (!binding) return line;
+  const ref = `\${${binding.name}}`;
+  if (version !== binding.version && version !== ref && version !== `$${binding.name}`) return line;
+  if ((version === ref || version === `$${binding.name}`) && m[3] === '"') return line;
+  return `${m[1]}force${m[2]}"${pkg}:${ref}"${m[5] ?? ""}${m[6] ?? ""}`;
+}
+
+/**
+ * Point managed constraints and resolutionStrategy forces at an auto-bumper column-0 version
+ * variable when the pin version equals that variable. Double quotes so Groovy interpolates.
+ * A nested def is out of scope and a different pin version stays a literal.
+ * dependencyManagement pins stay literals. Pure — unit-testable.
+ */
+export function relinkManagedConstraintVersions(content: string): string {
+  const vars = collectPublishedVersionVars(content);
+  if (vars.size === 0) return content;
+  const regions = [...findManagedBlocks(content)].sort((a, b) => b.begin - a.begin);
+  let out = content;
+  for (const region of regions) {
+    const block = out.slice(region.begin, region.end + region.endLen);
+    const next = block.split("\n").map(line => relinkForceLine(relinkConstraintLine(line, vars), vars)).join("\n");
+    if (next !== block) out = out.slice(0, region.begin) + next + out.slice(region.end + region.endLen);
+  }
+  return out;
 }
 
 /** Parse exclude entries out of an existing auto-bumper managed block. */
@@ -1043,10 +1153,15 @@ function mergeRegionFreeText(
 }
 
 /** Fold one block's constraints/excludes/forces/DM pins/free text into the merged view. */
-function absorbRegionBlock(data: ManagedRegionData, block: string): void {
-  for (const [pkg, e] of parseExistingConstraints(block)) if (!data.entries.has(pkg)) data.entries.set(pkg, e);
+function absorbRegionBlock(data: ManagedRegionData, block: string, content: string): void {
+  for (const [pkg, e] of parseExistingConstraints(block)) {
+    if (data.entries.has(pkg)) continue;
+    data.entries.set(pkg, { version: resolveConstraintVersion(e.version, content), because: e.because });
+  }
   for (const pkg of parseExistingExcludes(block)) data.excludeSet.add(pkg);
-  for (const [pkg, v] of parseExistingForces(block)) if (!data.forceMap.has(pkg)) data.forceMap.set(pkg, v);
+  for (const [pkg, v] of parseExistingForces(block)) {
+    if (!data.forceMap.has(pkg)) data.forceMap.set(pkg, resolveConstraintVersion(v, content));
+  }
   for (const [pkg, v] of parseExistingDmPins(block)) if (!data.dmPinMap.has(pkg)) data.dmPinMap.set(pkg, { version: v, because: "" });
   data.freeText = mergeRegionFreeText(data.freeText, parseBlockFreeText(block));
 }
@@ -1061,7 +1176,7 @@ function parseAllManagedRegions(content: string): ManagedRegionData {
     dmPinMap: new Map(),
     freeText: null,
   };
-  for (const region of data.regions) absorbRegionBlock(data, content.slice(region.begin, region.end + region.endLen));
+  for (const region of data.regions) absorbRegionBlock(data, content.slice(region.begin, region.end + region.endLen), content);
   return data;
 }
 
@@ -1338,8 +1453,10 @@ export function removeManagedPin(filePath: string, packageName: string): boolean
     const { begin: beginIdx, end: endIdx, endLen } = found;
     const block = content.slice(beginIdx, endIdx + endLen);
     const entries = parseExistingConstraints(block);
+    resolveConstraintEntries(entries, content);
     const excludeSet = parseExistingExcludes(block);
     const forceMap = parseExistingForces(block);
+    resolveForceMap(forceMap, content);
     const dmPinMap = new Map([...parseExistingDmPins(block)].map(([pkg, v]) => [pkg, { version: v, because: "" }]));
     const freeText = pruneFreeText(parseBlockFreeText(block), entries, excludeSet, forceMap, dmPinMap);
 
@@ -1355,6 +1472,7 @@ export function removeManagedPin(filePath: string, packageName: string): boolean
     }
   }
   if (!changed) return false;
+  content = relinkManagedConstraintVersions(content);
   fs.writeFileSync(filePath, content, "utf-8");
   return true;
 }
@@ -1872,7 +1990,79 @@ function matchBrace(content: string, openIdx: number): number {
   return -1;
 }
 
-/** Insertion point (just before the closing brace) of the first `dependencies {` block outside managed regions. Null when absent. */
+/** Test-scoped configuration line (`testImplementation`, `testRuntimeOnly`, `testCompileOnly`, …). */
+const TEST_CONFIG_LINE_RE = /^[ \t]*test[A-Z][A-Za-z0-9]*\b/;
+/** Blank line or a `//` comment sitting on the test section. */
+const TEST_SECTION_PREAMBLE_RE = /^[ \t]*(?:\/\/.*)?$/;
+
+function blockLineText(content: string, start: number, limit: number): string {
+  const nl = content.indexOf("\n", start);
+  const end = nl === -1 || nl > limit ? limit : nl;
+  const line = content.slice(start, end);
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+/** Starts of lines that are direct children of `dependencies { ... }` (nested blocks skipped). */
+function directDependencyLineStarts(content: string, openIdx: number, closeIdx: number): number[] {
+  const starts: number[] = [];
+  let depth = 1;
+  let i = openIdx + 1;
+  // Code sharing the `dependencies {` line (`dependencies { testImplementation "x"`) still counts.
+  if (i < closeIdx && content[i] !== "\n" && content[i] !== "\r") starts.push(i);
+  while (i < closeIdx) {
+    const ch = content[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < closeIdx && content[i] !== quote) {
+        if (content[i] === "\\") i++;
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "/" && content[i + 1] === "/") {
+      const nl = content.indexOf("\n", i);
+      i = nl === -1 || nl >= closeIdx ? closeIdx : nl;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    if (ch === "\n" && depth === 1 && i + 1 < closeIdx) starts.push(i + 1);
+    i++;
+  }
+  return starts;
+}
+
+/**
+ * Where a new `implementation` line goes inside one dependencies block: just before the first
+ * test-scoped configuration. Blank lines and `//` comments directly above that line stay with
+ * the test section. Null when the block has no test configuration.
+ */
+function testSectionInsertPoint(content: string, openIdx: number, closeIdx: number): number | null {
+  const starts = directDependencyLineStarts(content, openIdx, closeIdx);
+  let testAt = -1;
+  for (let i = 0; i < starts.length; i++) {
+    if (TEST_CONFIG_LINE_RE.test(blockLineText(content, starts[i]!, closeIdx))) {
+      testAt = i;
+      break;
+    }
+  }
+  if (testAt === -1) return null;
+  let insertAt = starts[testAt]!;
+  for (let i = testAt - 1; i >= 0; i--) {
+    const start = starts[i]!;
+    if (!TEST_SECTION_PREAMBLE_RE.test(blockLineText(content, start, closeIdx))) break;
+    insertAt = start;
+  }
+  return insertAt;
+}
+
+/**
+ * Insertion point for a new `implementation` line in the first `dependencies {` block outside
+ * managed regions. Before the test section when the block has one; otherwise just before the
+ * closing brace. Null when the file has no dependencies block.
+ */
 function findDependenciesBlockInsertPoint(content: string): number | null {
   const masked = maskManagedRegions(content);
   const re = /\bdependencies\s*\{/g;
@@ -1881,7 +2071,8 @@ function findDependenciesBlockInsertPoint(content: string): number | null {
     const openIdx = content.indexOf("{", m.index);
     if (openIdx === -1) continue;
     const closeIdx = matchBrace(content, openIdx);
-    if (closeIdx !== -1) return closeIdx;
+    if (closeIdx === -1) continue;
+    return testSectionInsertPoint(content, openIdx, closeIdx) ?? closeIdx;
   }
   return null;
 }
@@ -1959,8 +2150,9 @@ function findVersionVarsBlockEnd(content: string): number | null {
  * Upsert one explicit `implementation` declaration for a published-POM pin. Every managed
  * declaration references a dedicated per-entry version variable: when the file keeps its version
  * constants in a top-level block (a run of column-0 `def name = "v"` lines), the `def` lives there
- * and a single `implementation("g:a:${name}")` line sits in the first dependencies block; without
- * such a block the def sits directly above its impl instead. Both forms are double-quoted and
+ * and a single `implementation("g:a:${name}")` line sits in the first dependencies block, above
+ * any test-scoped configuration. Without such a block the def sits directly above its impl
+ * instead. Both forms are double-quoted and
  * marked with a trailing comment. A version move touches only the def (idempotent when at/above
  * target); a legacy inline marked line moves to variable form when the version moves; broken
  * pairs self-heal to an inline literal. Never rewrites user lines.
@@ -2431,7 +2623,7 @@ export function applyBumps(
     // Converge legacy inline marked lines (written by older runs) to the per-entry variable form.
     // No report credit: no version moves here. Runs on every apply, including cleanup-only runs.
     const normalized = normalizeManagedDeclLines(content, kotlin);
-    content = normalized.content;
+    content = relinkManagedConstraintVersions(normalized.content);
   }
 
   recordDroppedPins(result, dropped, shadowed);
