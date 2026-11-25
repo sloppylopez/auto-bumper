@@ -177,6 +177,210 @@ export function repoRequestInit(url: string, creds?: { user?: string; pass?: str
   return { headers, redirect: "follow" };
 }
 
+// ── Circuit breaker for degraded repository hosts ────────────────────────────────────────────
+// A fetch exception (timeout, DNS failure, connection refused) means the network path to that
+// host is broken — not that an artifact is missing; a response body that stalls past its read
+// deadline counts the same way. Without a breaker, every candidate in the
+// planning pass re-probes the dead host and burns 10s each (the v1.0.2 stall: ~27 serial calls
+// × 2 bases × 10s ≈ 9 minutes of silence). After two consecutive network failures a host is
+// skipped, but only for REPROBE_WINDOW_MS at a time: the fast mirror behind a flaky VPN (the
+// common case — corporate JFrog + Central fallback) recovers mid-run and must rejoin instead of
+// leaving every remaining fetch on the slower fallback. A truly dead host costs at most one
+// 10s timeout per window; a complete response — even 404/401 — proves the path is alive and
+// resets the counter fully (headers alone do not: the body may still stall). Process-lifetime
+// state: one CLI invocation is one run.
+const NETWORK_FAILURES_TO_TRIP = 2;
+/** A tripped host gets exactly one re-probe per window, so recovery takes at most one minute. */
+export const REPROBE_WINDOW_MS = 60_000;
+
+interface HostBreakerState {
+  failures: number;
+  /** When the host entered (or re-entered) the tripped state. */
+  trippedAt: number | null;
+  /** Consecutive complete-but-slow responses (cleared only by sustained fast responses). */
+  slowCount: number;
+  /** Consecutive fast responses since the last evidence — two in a row clear slowCount. */
+  fastStreak: number;
+  /** When the host was demoted for responding too slowly. */
+  degradedAt: number | null;
+}
+
+const breakerByHost = new Map<string, HostBreakerState>();
+/** Hosts that have returned a complete, fast response in this process. */
+const fastRepoHosts = new Set<string>();
+
+function freshHostState(): HostBreakerState {
+  return { failures: 0, trippedAt: null, slowCount: 0, fastStreak: 0, degradedAt: null };
+}
+
+function recordNetworkFailure(host: string): void {
+  const s = breakerByHost.get(host) ?? freshHostState();
+  s.failures += 1;
+  if (s.failures >= NETWORK_FAILURES_TO_TRIP) s.trippedAt = Date.now(); // (re)trip counts from now
+  breakerByHost.set(host, s);
+}
+
+/** A host is skipped while tripped and its re-probe window has not elapsed. */
+function isTripped(host: string): boolean {
+  const s = breakerByHost.get(host);
+  if (!s || s.failures < NETWORK_FAILURES_TO_TRIP) return false;
+  return Date.now() - (s.trippedAt ?? 0) < REPROBE_WINDOW_MS;
+}
+
+/** Hosts currently skipped by the breaker. */
+export function trippedRepoHosts(): string[] {
+  return [...breakerByHost.keys()].filter(isTripped);
+}
+
+/** A complete response slower than this is evidence of a degraded (not dead) host. */
+const SLOW_RESPONSE_MS = 10_000;
+/** Test hook: override the slow-response threshold (null restores the production default). */
+let slowResponseMsForTests: number | null = null;
+export function setSlowResponseThresholdForTests(ms: number | null): void {
+  slowResponseMsForTests = ms;
+}
+const SLOW_RESPONSES_TO_DEGRADE = 2;
+
+/** A complete but pathologically slow response counts toward demoting the host. */
+function recordSlowResponse(host: string): void {
+  const s = breakerByHost.get(host) ?? freshHostState();
+  s.slowCount += 1;
+  if (s.slowCount >= SLOW_RESPONSES_TO_DEGRADE) s.degradedAt = Date.now(); // (re)demote counts from now
+  breakerByHost.set(host, s);
+}
+
+/** A demoted host is skipped while its re-probe window has not elapsed. */
+function isDegraded(host: string): boolean {
+  const s = breakerByHost.get(host);
+  if (!s || s.degradedAt === null) return false;
+  return Date.now() - s.degradedAt < REPROBE_WINDOW_MS;
+}
+
+/** Hosts currently skipped because they respond too slowly. */
+export function degradedRepoHosts(): string[] {
+  return [...breakerByHost.keys()].filter(isDegraded);
+}
+
+/** Test hook: clear breaker state between tests. */
+export function resetRepoHostBreakerForTests(): void {
+  breakerByHost.clear();
+  fastRepoHosts.clear();
+}
+
+/**
+ * How many imported BOMs to fetch at once. Stay at 8 until a host has answered quickly
+ * and none are tripped or demoted, so the first wave does not stampede a slow repository.
+ */
+export function bomImportConcurrency(): number {
+  if (degradedRepoHosts().length > 0 || trippedRepoHosts().length > 0) return 8;
+  return fastRepoHosts.size === 0 ? 8 : 16;
+}
+
+/** Hard deadline for reading a response body, separate from the header timeout below. */
+const FETCH_BODY_TIMEOUT_MS = 30_000;
+/** Test hook: override the body-read deadline (null restores the production default). */
+let bodyTimeoutMsForTests: number | null = null;
+export function setFetchBodyTimeoutForTests(ms: number | null): void {
+  bodyTimeoutMsForTests = ms;
+}
+
+/** Hard deadline for the headers phase. Bun ties a fetch signal to body reads as well, so a signal
+ *  left attached would fail every slow-but-alive response at this point — the host is bounded by an
+ *  explicit AbortController that is cleared once the headers arrive. */
+const FETCH_HEADER_TIMEOUT_MS = 10_000;
+
+/**
+ * Read a response body with a hard deadline. A host that accepts connections and sends headers but
+ * then stalls the stream (observed on a corporate JFrog under concurrent load) would hang `res.text()`
+ * forever. A stalled body is evidence of a broken path, not a missing artifact: cancel it and count a
+ * network failure for the host so the breaker can skip it. A rejected body read returns null WITHOUT
+ * attribution — headers arrived fine, so the path is alive.
+ */
+async function readBodyWithTimeout(res: Response, host: string, startedAt: number): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const deadline = new Promise<null>(resolve => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, bodyTimeoutMsForTests ?? FETCH_BODY_TIMEOUT_MS);
+  });
+  const text = res.text().catch(() => null as string | null); // never an unhandled rejection
+  const raced = await Promise.race([text, deadline]);
+  clearTimeout(timer!);
+  if (timedOut) {
+    res.body?.cancel().catch(() => {});
+    recordNetworkFailure(host);
+    return null;
+  }
+  noteUsableResponse(host, startedAt); // body read completed (or failed after headers) — path is alive
+  return raced; // null here means the body read itself failed — not a host failure
+}
+
+/** A complete response proves the host's path is alive. A fast one clears failures (and rejoins a
+ *  penalized host); a slow one counts toward demoting the host so a faster fallback can serve
+ *  (re-probed every minute). */
+function noteUsableResponse(host: string, startedAt: number): void {
+  if (Date.now() - startedAt > (slowResponseMsForTests ?? SLOW_RESPONSE_MS)) {
+    fastRepoHosts.delete(host);
+    recordSlowResponse(host);
+  } else {
+    fastRepoHosts.add(host);
+    markHostAlive(host);
+  }
+}
+
+/** A complete, usable response proves the host's path is alive and clears its failure count. While
+ *  penalized (tripped or demoted) it is a successful re-probe: full reset, the host rejoins.
+ *  Otherwise a single fast response does NOT clear slow evidence — a flapping host (slow, fast,
+ *  slow) must still be able to demote instead of making every fetch pay its latency; two
+ *  consecutive fast responses prove sustained health and do clear it. */
+function markHostAlive(host: string): void {
+  const s = breakerByHost.get(host);
+  if (!s) return;
+  s.failures = 0;
+  if (s.trippedAt !== null || s.degradedAt !== null) {
+    s.trippedAt = null;
+    s.degradedAt = null;
+    s.slowCount = 0;
+    s.fastStreak = 0;
+    return;
+  }
+  s.fastStreak += 1;
+  if (s.fastStreak >= 2) {
+    s.slowCount = 0;
+    s.fastStreak = 0;
+  }
+}
+
+/** One fetch attempt attributed to its host for the breaker, with a hard header deadline. Null on
+ *  skip (tripped or demoted) or network failure; startedAt lets the caller measure total response
+ *  latency. Liveness is NOT claimed here: an eager reset on header arrival would erase body-stall
+ *  failures (headers OK, stream never completes) before they can accumulate a trip, so the caller
+ *  marks the host alive only once the response is fully usable. */
+async function fetchWithBreaker(url: string | URL, init: RequestInit): Promise<{ res: Response; startedAt: number } | null> {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return null;
+  }
+  if (isTripped(host) || isDegraded(host)) return null;
+  const startedAt = Date.now();
+  const ctrl = new AbortController();
+  const headerTimer = setTimeout(() => ctrl.abort(), FETCH_HEADER_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, signal: ctrl.signal });
+  } catch {
+    clearTimeout(headerTimer);
+    recordNetworkFailure(host); // a header timeout and a network error are host evidence alike
+    return null;
+  }
+  clearTimeout(headerTimer);
+  return { res, startedAt }; // liveness is proven by the caller once the response is fully usable
+}
+
 /** Fetch a document with a short timeout and optional env-based Basic auth. Null on any failure. */
 export async function fetchText(url: string): Promise<string | null> {
   const init = repoRequestInit(url, {
@@ -184,21 +388,43 @@ export async function fetchText(url: string): Promise<string | null> {
     pass: process.env.JFROG_TOKEN || process.env.MAVEN_PASSWORD,
   });
   if (!init) return null;
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return null; // malformed URL — repoRequestInit should have rejected it already
+  }
 
   try {
-    const res = await fetch(url, { headers: init.headers, signal: AbortSignal.timeout(10_000), redirect: init.redirect });
+    const first = await fetchWithBreaker(url, { headers: init.headers, redirect: init.redirect });
+    if (!first) return null;
+    const res = first.res;
     if (init.redirect === "manual" && res.status >= 300 && res.status < 400) {
+      noteUsableResponse(host, first.startedAt); // origin answered completely — it is alive whatever we do with the redirect
       const loc = res.headers.get("location");
       if (!loc) return null;
-      const next = new URL(loc, url);
+      let next: URL;
+      try {
+        next = new URL(loc, url);
+      } catch {
+        return null; // malformed Location — not a network failure of the origin host
+      }
       if (next.protocol !== "https:") return null;
-      const again = await fetch(next, { signal: AbortSignal.timeout(10_000), redirect: "manual" });
-      if (!again.ok) return null;
-      return await again.text();
+      // The follow hop is a different host: it checks and trips its own breaker entry.
+      const again = await fetchWithBreaker(next, { redirect: "manual" });
+      if (!again || !again.res.ok) {
+        if (again) noteUsableResponse(next.hostname, again.startedAt); // complete response from the follow host
+        return null;
+      }
+      return await readBodyWithTimeout(again.res, next.hostname, again.startedAt);
     }
-    if (!res.ok) return null;
-    return await res.text();
+    if (!res.ok) {
+      noteUsableResponse(host, first.startedAt); // a complete 4xx/5xx response proves the path is alive
+      return null;
+    }
+    return await readBodyWithTimeout(res, host, first.startedAt);
   } catch {
+    // Body-read failure after headers arrived — don't attribute it to the host.
     return null;
   }
 }

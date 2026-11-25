@@ -1163,6 +1163,12 @@ export function dedupeResolvedPackages(packages: PackageRef[]): PackageRef[] {
         if (!requiredBy.includes(parent)) requiredBy.push(parent);
       }
     }
+    if (pkg.configurations?.length) {
+      const configurations = existing.configurations ?? (existing.configurations = []);
+      for (const c of pkg.configurations) {
+        if (!configurations.includes(c)) configurations.push(c);
+      }
+    }
   }
   return [...unique.values()];
 }
@@ -1520,7 +1526,8 @@ interface GradleConfigOutcome {
 }
 
 /** Merge one configuration's parsed tree into the running totals. */
-function foldGradleConfigParsed(parsed: ParseResult, outcome: GradleConfigOutcome): void {
+function foldGradleConfigParsed(parsed: ParseResult, outcome: GradleConfigOutcome, config: string): void {
+  for (const pkg of parsed.packages) pkg.configurations = [config];
   outcome.packages.push(...parsed.packages);
   if (parsed.warnings?.length) outcome.warnings.push(...parsed.warnings);
   for (const u of parsed.unresolved ?? []) outcome.unresolved.add(u);
@@ -1575,7 +1582,7 @@ function processOneGradleConfig(
     acc.warnings.push(`${config}: empty output (may not exist in this project)`);
     return;
   }
-  foldGradleConfigParsed(parseGradleTree(result.output, filePath), acc);
+  foldGradleConfigParsed(parseGradleTree(result.output, filePath), acc, config);
 }
 
 /** Resolve ALL dependencies via gradlew across multiple configurations */
@@ -1635,7 +1642,7 @@ async function resolveViaGradlewAsync(
       continue;
     }
 
-    foldGradleConfigParsed(parseGradleTree(result.output, filePath), { packages: allPackages, warnings, unresolved: unresolvedSet });
+    foldGradleConfigParsed(parseGradleTree(result.output, filePath), { packages: allPackages, warnings, unresolved: unresolvedSet }, config);
   }
 
   return finishGradleResolution(allPackages, warnings, unresolvedSet);

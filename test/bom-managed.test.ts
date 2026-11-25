@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { computeProtectedPins, fetchBomManagedVersions, parseBomManagedVersions } from "../src/lib/bom-managed.ts";
+import { computeProtectedPins, declaredCoordsNeedDeepBom, fetchBomManagedVersions, fetchBomManagedVersionsDeep, fetchBomPomXml, parseBomImports, parseBomManagedVersions, resolveBomManagedVersionsDeep, setBomRepoPreferWindowForTests } from "../src/lib/bom-managed.ts";
 import { applyBumps } from "../src/lib/gradle-editor.ts";
 import type { AdvisoryEntry } from "../src/lib/types.ts";
 
@@ -267,6 +267,396 @@ describe("fetchBomManagedVersions", () => {
       }
     });
   });
+
+  it("fetches the BOM plus imported nested BOMs and caches under .deep.json", async () => {
+    await withTempCache(async (cacheDir, manifestPath) => {
+      const restore = stubFetch(url => {
+        if (url.includes("repo.internal.example")) return new Response(null, { status: 500 });
+        if (url.includes("jackson-bom")) return new Response(NESTED_BOM_POM, { status: 200 });
+        return new Response(ROOT_BOM_WITH_IMPORTS, { status: 200 });
+      });
+      try {
+        const map = await fetchBomManagedVersionsDeep(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1");
+        expect(map).not.toBeNull();
+        // Root-managed entry survives, and the nested BOM's entries are merged in.
+        expect(map!.get("org.example:root-lib")).toBe("1.0.0");
+        expect(map!.get("com.fasterxml.jackson.core:jackson-databind")).toBe("2.19.2");
+        const deepCache = `${cacheFile(cacheDir)}.deep.json`;
+        expect(fs.existsSync(deepCache)).toBe(true);
+        // The flat cache is untouched — a plain fetch would still miss and re-fetch.
+        expect(fs.existsSync(cacheFile(cacheDir))).toBe(false);
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  it("serves repeat deep lookups from the .deep.json cache without fetching", async () => {
+    await withTempCache(async (_cacheDir, manifestPath) => {
+      let fetches = 0;
+      const restore = stubFetch(() => {
+        fetches++;
+        return new Response(ROOT_BOM_WITH_IMPORTS, { status: 200 });
+      });
+      try {
+        const first = await fetchBomManagedVersionsDeep(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1");
+        expect(first).not.toBeNull();
+
+        fetches = 0;
+        globalThis.fetch = (() => Promise.reject(new Error("network disabled"))) as typeof globalThis.fetch;
+        const second = await fetchBomManagedVersionsDeep(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1");
+        expect(second).not.toBeNull();
+        expect(second!.get("org.example:root-lib")).toBe("1.0.0");
+        expect(fetches).toBe(0); // cache hit — no network
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  it("reuses the root POM already parsed for the flat map", async () => {
+    await withTempCache(async (cacheDir, manifestPath) => {
+      let rootFetches = 0;
+      const restore = stubFetch(url => {
+        if (url.includes("/quarkus-bom/")) rootFetches++;
+        if (url.includes("jackson-bom")) return new Response(NESTED_BOM_POM, { status: 200 });
+        return new Response(ROOT_BOM_WITH_IMPORTS, { status: 200 });
+      });
+      try {
+        await fetchBomManagedVersions(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1");
+        const afterFlat = rootFetches;
+        expect(fs.existsSync(`${cacheFile(cacheDir)}.parts.json`)).toBe(true);
+        const map = await fetchBomManagedVersionsDeep(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1");
+        expect(rootFetches).toBe(afterFlat);
+        expect(map!.get("com.fasterxml.jackson.core:jackson-databind")).toBe("2.19.2");
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  it("does not cache a partial deep map when needed coordinates are covered early", async () => {
+    await withTempCache(async (cacheDir, manifestPath) => {
+      const imported = (artifact: string, version: string) =>
+        depEntry("org.example", artifact, version, "        <type>pom</type>\n        <scope>import</scope>");
+      const bom = (entries: string) =>
+        `<project><dependencyManagement><dependencies>${entries}</dependencies></dependencyManagement></project>`;
+      const root = bom(
+        depEntry("org.example", "root-lib", "1.0.0") +
+          imported("first-bom", "1.0.0") +
+          imported("second-bom", "1.0.0") +
+          imported("third-bom", "1.0.0"),
+      );
+      const calls: string[] = [];
+      const restore = stubFetch(url => {
+        calls.push(url);
+        if (url.includes("first-bom")) {
+          return new Response(bom(depEntry("org.example", "shared-lib", "1.0.0") + depEntry("org.example", "first-only-lib", "1.0.0")), { status: 200 });
+        }
+        if (url.includes("second-bom")) {
+          return new Response(bom(depEntry("org.example", "shared-lib", "2.0.0") + depEntry("org.example", "second-only-lib", "1.0.0")), { status: 200 });
+        }
+        if (url.includes("third-bom")) {
+          return new Response(bom(depEntry("org.example", "third-only-lib", "1.0.0")), { status: 200 });
+        }
+        return new Response(root, { status: 200 });
+      });
+      try {
+        const map = await fetchBomManagedVersionsDeep(manifestPath, "io.quarkus.platform", "quarkus-bom", "3.33.4.1", {
+          needed: new Set(["org.example:second-only-lib"]),
+        });
+        expect(map!.get("org.example:shared-lib")).toBe("1.0.0");
+        expect(map!.get("org.example:second-only-lib")).toBe("1.0.0");
+        expect(calls.some(url => url.includes("third-bom"))).toBe(false);
+        expect(fs.existsSync(`${cacheFile(cacheDir)}.deep.json`)).toBe(false);
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  it("keeps the project repository POM when it answers inside the prefer window", async () => {
+    await withTempCache(async (_cacheDir, manifestPath) => {
+      setBomRepoPreferWindowForTests(200);
+      const restore = stubFetch(url => {
+        if (url.includes("repo.internal.example")) {
+          return new Response(`<project><dependencyManagement><dependencies>${depEntry("org.example", "from-project", "1.0.0")}</dependencies></dependencyManagement></project>`, { status: 200 });
+        }
+        return new Promise(resolve => setTimeout(() => resolve(new Response(`<project><dependencyManagement><dependencies>${depEntry("org.example", "from-central", "1.0.0")}</dependencies></dependencyManagement></project>`, { status: 200 })), 40));
+      });
+      try {
+        const xml = await fetchBomPomXml(manifestPath, "org.example", "lib", "1.0.0");
+        expect(xml).toContain("from-project");
+      } finally {
+        setBomRepoPreferWindowForTests(null);
+        restore();
+      }
+    });
+  });
+
+  it("uses Maven Central when the project repository is slower than the prefer window", async () => {
+    await withTempCache(async (_cacheDir, manifestPath) => {
+      setBomRepoPreferWindowForTests(20);
+      const restore = stubFetch(url => {
+        if (url.includes("repo.internal.example")) {
+          return new Promise(resolve => setTimeout(() => resolve(new Response(`<project><dependencyManagement><dependencies>${depEntry("org.example", "from-project", "1.0.0")}</dependencies></dependencyManagement></project>`, { status: 200 })), 80));
+        }
+        return new Response(`<project><dependencyManagement><dependencies>${depEntry("org.example", "from-central", "1.0.0")}</dependencies></dependencyManagement></project>`, { status: 200 });
+      });
+      try {
+        const xml = await fetchBomPomXml(manifestPath, "org.example", "lib", "1.0.0");
+        expect(xml).toContain("from-central");
+      } finally {
+        setBomRepoPreferWindowForTests(null);
+        restore();
+      }
+    });
+  });
+
+  it("waits for the project repository when Maven Central has no POM", async () => {
+    await withTempCache(async (_cacheDir, manifestPath) => {
+      setBomRepoPreferWindowForTests(15);
+      const restore = stubFetch(url => {
+        if (url.includes("repo.internal.example")) {
+          return new Promise(resolve => setTimeout(() => resolve(new Response(`<project><dependencyManagement><dependencies>${depEntry("org.example", "private-lib", "1.0.0")}</dependencies></dependencyManagement></project>`, { status: 200 })), 40));
+        }
+        return new Response(null, { status: 404 });
+      });
+      try {
+        const xml = await fetchBomPomXml(manifestPath, "org.example", "private-lib", "1.0.0");
+        expect(xml).toContain("private-lib");
+      } finally {
+        setBomRepoPreferWindowForTests(null);
+        restore();
+      }
+    });
+  });
+});
+
+const ROOT_BOM_WITH_IMPORTS = [
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+  "<project>",
+  "  <modelVersion>4.0.0</modelVersion>",
+  "  <groupId>io.quarkus.platform</groupId>",
+  "  <artifactId>quarkus-bom</artifactId>",
+  "  <version>3.33.4.1</version>",
+  "  <packaging>pom</packaging>",
+  "  <dependencyManagement>",
+  "    <dependencies>",
+  depEntry("org.example", "root-lib", "1.0.0"),
+  depEntry("com.fasterxml.jackson.core", "jackson-core", "2.19.0"),
+  depEntry("com.fasterxml.jackson", "jackson-bom", "2.19.0", "        <type>pom</type>\n        <scope>import</scope>"),
+  "    </dependencies>",
+  "  </dependencyManagement>",
+  "</project>",
+].join("\n");
+
+const NESTED_BOM_POM = [
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+  "<project>",
+  "  <groupId>com.fasterxml.jackson</groupId>",
+  "  <artifactId>jackson-bom</artifactId>",
+  "  <version>2.19.0</version>",
+  "  <packaging>pom</packaging>",
+  "  <dependencyManagement>",
+  "    <dependencies>",
+  depEntry("com.fasterxml.jackson.core", "jackson-core", "2.19.2"),
+  depEntry("com.fasterxml.jackson.core", "jackson-databind", "2.19.2"),
+  "    </dependencies>",
+  "  </dependencyManagement>",
+  "</project>",
+].join("\n");
+
+describe("parseBomImports", () => {
+  it("returns import-scoped entries with resolved properties, in declaration order", () => {
+    const pom = [
+      "<project>",
+      "  <properties>",
+      "    <nested.bom.version>2.19.0</nested.bom.version>",
+      "  </properties>",
+      "  <dependencyManagement>",
+      "    <dependencies>",
+      depEntry("org.example", "plain-lib", "1.0.0"),
+      depEntry("com.fasterxml.jackson", "jackson-bom", "${nested.bom.version}", "        <type>pom</type>\n        <scope>import</scope>"),
+      "    </dependencies>",
+      "  </dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    expect(parseBomImports(pom)).toEqual([
+      { group: "com.fasterxml.jackson", artifact: "jackson-bom", version: "2.19.0" },
+    ]);
+  });
+
+  it("returns an empty list when nothing is import-scoped", () => {
+    expect(parseBomImports(BOM_POM)).toEqual([]);
+  });
+});
+
+describe("resolveBomManagedVersionsDeep", () => {
+  type Fetcher = (group: string, artifact: string, version: string) => Promise<string | null>;
+
+  function fetcherFor(entries: Record<string, string>): Fetcher {
+    const log: string[] = [];
+    return async (g, a, v) => {
+      log.push(`${g}:${a}@${v}`);
+      return entries[`${g}:${a}@${v}`] ?? null;
+    };
+  }
+
+  it("merges root and imported BOMs; outer declarations win", async () => {
+    const fetchPomXml = fetcherFor({
+      "com.fasterxml.jackson:jackson-bom@2.19.0": NESTED_BOM_POM,
+    });
+    const map = await resolveBomManagedVersionsDeep(ROOT_BOM_WITH_IMPORTS, fetchPomXml);
+    expect(map.get("org.example:root-lib")).toBe("1.0.0");
+    // Root declares jackson-core 2.19.0 — it must win over the nested BOM's 2.19.2.
+    expect(map.get("com.fasterxml.jackson.core:jackson-core")).toBe("2.19.0");
+    // Not declared in the root, so the nested value is merged in.
+    expect(map.get("com.fasterxml.jackson.core:jackson-databind")).toBe("2.19.2");
+  });
+
+  it("lets the first import win when two imported BOMs manage the same coordinate", async () => {
+    const root = [
+      "<project>",
+      "  <dependencyManagement>",
+      "    <dependencies>",
+      depEntry("org.example", "first-bom", "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      depEntry("org.example", "second-bom", "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      "    </dependencies>",
+      "  </dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    const bom = (entries: string) => [
+      "<project>",
+      `  <dependencyManagement><dependencies>${entries}  </dependencies></dependencyManagement>`,
+      "</project>",
+    ].join("\n");
+    const fetchPomXml = fetcherFor({
+      "org.example:first-bom@1.0.0": bom(depEntry("org.example", "shared-lib", "1.0.0") + depEntry("org.example", "first-only-lib", "1.0.0")),
+      "org.example:second-bom@1.0.0": bom(depEntry("org.example", "shared-lib", "2.0.0") + depEntry("org.example", "second-only-lib", "1.0.0")),
+    });
+    const map = await resolveBomManagedVersionsDeep(root, fetchPomXml);
+    expect(map.get("org.example:first-only-lib")).toBe("1.0.0");
+    expect(map.get("org.example:second-only-lib")).toBe("1.0.0");
+    // shared-lib is managed by both imports; the first import's value wins.
+    expect(map.get("org.example:shared-lib")).toBe("1.0.0");
+  });
+
+  it("stops following imports at the depth cap", async () => {
+    const chain = (ownLib: string, importLib?: string) => [
+      "<project>",
+      "  <dependencyManagement><dependencies>",
+      depEntry("org.example", ownLib, "1.0.0"),
+      ...(importLib ? [depEntry("org.example", importLib, "1.0.0", "        <type>pom</type>\n        <scope>import</scope>")] : []),
+      "  </dependencies></dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    const fetchPomXml = fetcherFor({
+      "org.example:mid-bom@1.0.0": chain("mid-lib", "leaf-bom"),
+      "org.example:leaf-bom@1.0.0": chain("leaf-lib"),
+    });
+    const root = [
+      "<project>",
+      "  <dependencyManagement><dependencies>",
+      depEntry("org.example", "root-lib", "1.0.0"),
+      depEntry("org.example", "mid-bom", "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      "  </dependencies></dependencyManagement>",
+      "</project>",
+    ].join("\n");
+
+    const shallow = await resolveBomManagedVersionsDeep(root, fetchPomXml, 1);
+    expect(shallow.get("org.example:root-lib")).toBe("1.0.0");
+    expect(shallow.get("org.example:mid-lib")).toBe("1.0.0"); // first-level import still merged
+    expect(shallow.has("org.example:leaf-lib")).toBe(false); // its import chain is cut
+
+    const deep = await resolveBomManagedVersionsDeep(root, fetchPomXml, 3);
+    expect(deep.get("org.example:leaf-lib")).toBe("1.0.0");
+  });
+
+  it("guards against import cycles without refetching", async () => {
+    const bomA = [
+      "<project>",
+      "  <dependencyManagement><dependencies>",
+      depEntry("org.example", "a-lib", "1.0.0"),
+      depEntry("org.example", "bom-b", "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      "  </dependencies></dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    const bomB = [
+      "<project>",
+      "  <dependencyManagement><dependencies>",
+      depEntry("org.example", "b-lib", "1.0.0"),
+      depEntry("org.example", "bom-a", "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      "  </dependencies></dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    let fetches = 0;
+    const fetchPomXml: Fetcher = async (g, a) => {
+      fetches++;
+      return a === "bom-a" ? bomA : bomB;
+    };
+    const map = await resolveBomManagedVersionsDeep(bomA, fetchPomXml);
+    expect(map.get("org.example:a-lib")).toBe("1.0.0");
+    expect(map.get("org.example:b-lib")).toBe("1.0.0");
+    // bom-a (root) + bom-b; the cycle back to bom-a is not followed again.
+    expect(fetches).toBe(2);
+  });
+
+  it("tolerates an unserved nested BOM", async () => {
+    const map = await resolveBomManagedVersionsDeep(ROOT_BOM_WITH_IMPORTS, fetcherFor({}));
+    expect(map.get("org.example:root-lib")).toBe("1.0.0");
+    expect(map.has("com.fasterxml.jackson.core:jackson-databind")).toBe(false);
+  });
+
+  it("fetches a node's imports concurrently within the concurrency bound", async () => {
+    const root = [
+      "<project>",
+      "  <dependencyManagement><dependencies>",
+      ...Array.from(
+        { length: 10 },
+        (_, i) => depEntry("org.example", `bom-${i}`, "1.0.0", "        <type>pom</type>\n        <scope>import</scope>"),
+      ),
+      "  </dependencies></dependencyManagement>",
+      "</project>",
+    ].join("\n");
+    let inFlight = 0;
+    let maxInFlight = 0;
+    // Resolves immediately: the worker pool starts every worker's first fetch synchronously,
+    // so overlap is structural (no wall-clock delay needed) — a serial walk would peak at 1.
+    const fetchPomXml: Fetcher = (_g, a) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return Promise.resolve(
+        `<project><dependencyManagement><dependencies>${depEntry("org.example", `${a}-lib`, "1.0.0")}</dependencies></dependencyManagement></project>`,
+      ).finally(() => {
+        inFlight--;
+      });
+    };
+    const map = await resolveBomManagedVersionsDeep(root, fetchPomXml);
+    expect(maxInFlight).toBeGreaterThan(1); // parallel, not serial
+    expect(maxInFlight).toBeLessThanOrEqual(8); // bounded by the default concurrency
+    for (let i = 0; i < 10; i++) expect(map.get(`org.example:bom-${i}-lib`)).toBe("1.0.0");
+  });
+
+  it("stops once the needed coordinate is covered and does not fetch a later import", async () => {
+    const imported = (artifact: string) =>
+      depEntry("org.example", artifact, "1.0.0", "        <type>pom</type>\n        <scope>import</scope>");
+    const bom = (entries: string) =>
+      `<project><dependencyManagement><dependencies>${entries}</dependencies></dependencyManagement></project>`;
+    const root = bom(imported("first-bom") + imported("second-bom") + imported("third-bom"));
+    const calls: string[] = [];
+    const fetchPomXml: Fetcher = async (_g, artifact) => {
+      calls.push(artifact);
+      if (artifact === "first-bom") return bom(depEntry("org.example", "shared-lib", "1.0.0") + depEntry("org.example", "first-only-lib", "1.0.0"));
+      if (artifact === "second-bom") return bom(depEntry("org.example", "shared-lib", "2.0.0") + depEntry("org.example", "second-only-lib", "1.0.0"));
+      return bom(depEntry("org.example", "third-only-lib", "1.0.0"));
+    };
+    const map = await resolveBomManagedVersionsDeep(root, fetchPomXml, 3, 8, new Set(["org.example:second-only-lib"]));
+    expect(calls).toEqual(["first-bom", "second-bom"]);
+    expect(map.get("org.example:shared-lib")).toBe("1.0.0");
+    expect(map.get("org.example:second-only-lib")).toBe("1.0.0");
+    expect(map.has("org.example:third-only-lib")).toBe(false);
+  });
 });
 
 function withTempGradle(content: string, run: (filePath: string) => void): void {
@@ -329,5 +719,21 @@ describe("computeProtectedPins", () => {
       const protectedPins = computeProtectedPins(fs.readFileSync(filePath, "utf-8"), bomMap, [jaxbAdvisory("1.0.0")]);
       expect(protectedPins.size).toBe(0);
     });
+  });
+});
+
+describe("declaredCoordsNeedDeepBom", () => {
+  const flat = new Map([["org.springframework:spring-web", "6.1.5"], ["com.fasterxml.jackson.core:jackson-core", "2.17.0"]]);
+
+  it("skips the deep fetch when every declared coordinate is already in the flat map", () => {
+    expect(declaredCoordsNeedDeepBom(flat, ["org.springframework:spring-web", "com.fasterxml.jackson.core:jackson-core"])).toBe(false);
+  });
+
+  it("deep-fetches when a declared coordinate is missing from the flat map", () => {
+    expect(declaredCoordsNeedDeepBom(flat, ["org.springframework:spring-web", "io.netty:netty-codec-http2"])).toBe(true);
+  });
+
+  it("deep-fetches when the flat map could not be loaded", () => {
+    expect(declaredCoordsNeedDeepBom(null, ["org.springframework:spring-web"])).toBe(true);
   });
 });

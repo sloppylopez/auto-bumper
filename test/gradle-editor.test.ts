@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AUTO_DEPENDER_GRADLE_MARKER_BEGIN, AUTO_DEPENDER_GRADLE_MARKER_END, GRADLE_MARKER_BEGIN, GRADLE_MARKER_END } from "../src/lib/brand.ts";
-import { applyBumps, applyRenames, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, parseUserForces, predictAlignedChecks, readDeclaredVersion, removeManagedPin } from "../src/lib/gradle-editor.ts";
+import { applyBumps, applyRenames, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, normalizeManagedDeclLines, parseUserForces, predictAlignedChecks, readDeclaredVersion, removeManagedPin, upsertPublishedPomDecls, usesMavenPublish } from "../src/lib/gradle-editor.ts";
 
 function withTempGradle(content: string, run: (filePath: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-bumper-gradle-"));
@@ -1686,5 +1686,513 @@ describe("legacy managed-block brands", () => {
       expect(content).not.toContain("org.ow2.asm:asm");
       expect(content).toContain("implementation('com.example:keep:2.0.0')");
     });
+  });
+});
+
+describe("usesMavenPublish", () => {
+  it("detects the maven-publish plugin and publishing blocks", () => {
+    expect(usesMavenPublish("plugins {\n    id 'java-library'\n    id 'maven-publish'\n}\n")).toBe(true);
+    expect(usesMavenPublish("apply plugin: 'maven-publish'\n")).toBe(true);
+    expect(usesMavenPublish("publishing {\n    publications {\n        mavenJava(MavenPublication)\n    }\n}\n")).toBe(true);
+  });
+
+  it("does not detect plain library projects", () => {
+    expect(usesMavenPublish("plugins {\n    id 'java-library'\n}\ndependencies {\n    implementation 'org.slf4j:slf4j-api:2.0.16'\n}\n")).toBe(false);
+  });
+});
+
+describe("upsertPublishedPomDecls", () => {
+  const PINS = [
+    { packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4" },
+    { packageName: "tools.jackson.core:jackson-core", targetVersion: "3.1.8" },
+  ];
+  const RUNTIME = new Set(["com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"]);
+
+  it("inserts def + implementation variable pairs into the first dependencies block, sorted by coordinate", () => {
+    const content = "plugins {\n    id 'java-library'\n}\ndependencies {\n    implementation('org.slf4j:slf4j-api:2.0.16')\n}\n";
+    const { content: out, declared } = upsertPublishedPomDecls(content, PINS, RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"]);
+    // Per-entry version variables, def directly above its implementation line.
+    expect(out).toContain(
+      '    def jacksonCoreVersion = "2.22.4" // auto-bumper\n' +
+        '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+    );
+    // Same artifact name under a different group gets a disambiguated variable.
+    expect(out).toContain(
+      '    def coreJacksonCoreVersion = "3.1.8" // auto-bumper\n' +
+        '    implementation("tools.jackson.core:jackson-core:${coreJacksonCoreVersion}") // auto-bumper',
+    );
+    // Sorted insertion keeps the coordinate order stable across runs.
+    expect(out.indexOf("com.fasterxml")).toBeLessThan(out.indexOf("tools.jackson"));
+    // The user line is untouched.
+    expect(out).toContain("implementation('org.slf4j:slf4j-api:2.0.16')");
+  });
+
+  it("is idempotent on a second run", () => {
+    const content = "dependencies {\n    implementation('org.slf4j:slf4j-api:2.0.16')\n}\n";
+    const first = upsertPublishedPomDecls(content, PINS, RUNTIME, false).content;
+    const second = upsertPublishedPomDecls(first, PINS, RUNTIME, false);
+    expect(second.content).toBe(first);
+    // Nothing was written on the second run — no credit.
+    expect(second.declared).toEqual([]);
+  });
+
+  it("converges our own legacy marked line to the variable pair when the target moves", () => {
+    const content = "dependencies {\n    implementation('com.fasterxml.jackson.core:jackson-core:2.22.4') // auto-bumper\n}\n";
+    const { content: out, declared } = upsertPublishedPomDecls(content, [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0" }], RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core"]);
+    expect(out).toContain('def jacksonCoreVersion = "2.23.0" // auto-bumper');
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+    expect(out.match(/jackson-core/g)!.length).toBe(1);
+  });
+
+  it("never touches a user-declared coordinate", () => {
+    const content = "dependencies {\n    implementation('com.fasterxml.jackson.core:jackson-core:2.9.0')\n}\n";
+    const { content: out, declared } = upsertPublishedPomDecls(content, PINS, RUNTIME, false);
+    expect(declared).toEqual(["tools.jackson.core:jackson-core"]);
+    // The user line stays as-is and no second declaration is added for that coordinate…
+    expect(out).toContain("implementation('com.fasterxml.jackson.core:jackson-core:2.9.0')\n");
+    expect(out.match(/com\.fasterxml\.jackson\.core:jackson-core/g)!.length).toBe(1);
+    // …while the undeclared sibling pin is still declared for the published POM.
+    expect(out).toContain('def jacksonCoreVersion = "3.1.8" // auto-bumper');
+    expect(out).toContain('implementation("tools.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+  });
+
+  it("skips packages that are not on the runtime classpath", () => {
+    const content = "dependencies {\n}\n";
+    const { content: out } = upsertPublishedPomDecls(content, PINS, new Set(["com.fasterxml.jackson.core:jackson-core"]), false);
+    expect(out).toContain('def jacksonCoreVersion = "2.22.4" // auto-bumper');
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+    expect(out).not.toContain("tools.jackson");
+  });
+
+  it("leaves content unchanged when there is no dependencies block", () => {
+    const content = "plugins {\n    id 'java-library'\n}\n";
+    const r = upsertPublishedPomDecls(content, PINS, RUNTIME, false);
+    expect(r.content).toBe(content);
+    expect(r.declared).toEqual([]);
+  });
+
+  it("uses double quotes and val in Kotlin DSL files", () => {
+    const content = "dependencies {\n}\n";
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, true);
+    expect(out).toContain('val jacksonCoreVersion = "2.22.4" // auto-bumper');
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+  });
+
+  it("fresh insert writes an exact def + implementation pair with 4-space indent", () => {
+    const content = "dependencies {\n}\n";
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, false);
+    expect(out).toBe([
+      "dependencies {",
+      '    def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n"));
+  });
+
+  it("re-bump of a variable-form pair updates only the def version", () => {
+    const content = [
+      "dependencies {",
+      '    def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    const { content: out, declared } = upsertPublishedPomDecls(content, [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0" }], RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core"]);
+    // Byte-identical except for the def version — the implementation line is never rewritten.
+    expect(out).toBe(content.replace('def jacksonCoreVersion = "2.22.4"', 'def jacksonCoreVersion = "2.23.0"'));
+    const again = upsertPublishedPomDecls(out, [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0" }], RUNTIME, false);
+    expect(again.content).toBe(out);
+    expect(again.declared).toEqual([]);
+  });
+
+  it("fresh insert places the def in the top-level version block and a single impl line in dependencies{}", () => {
+    const content = [
+      "plugins {",
+      "    id 'java-library'",
+      "}",
+      "",
+      'def slf4j_version = "2.0.16"',
+      "// Jackson stays on the 2.x line for annotations",
+      'def jackson_annotations_version = "2.21"',
+      "",
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:' + slf4j_version",
+      "}",
+      "",
+    ].join("\n");
+    const { content: out, declared } = upsertPublishedPomDecls(content, PINS, RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core", "tools.jackson.core:jackson-core"]);
+    // Both defs land at column 0 right after the last variable line of the block — comment lines
+    // do not break the run — and dependencies{} carries one impl line per coordinate.
+    const expected = [
+      "plugins {",
+      "    id 'java-library'",
+      "}",
+      "",
+      'def slf4j_version = "2.0.16"',
+      "// Jackson stays on the 2.x line for annotations",
+      'def jackson_annotations_version = "2.21"',
+      'def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      'def coreJacksonCoreVersion = "3.1.8" // auto-bumper',
+      "",
+      "dependencies {",
+      "    implementation 'org.slf4j:slf4j-api:' + slf4j_version",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      '    implementation("tools.jackson.core:jackson-core:${coreJacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    expect(out).toBe(expected);
+  });
+
+  it("re-bump finds the managed def in the top-level version block, not just above the impl", () => {
+    const content = [
+      'def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      "",
+      "dependencies {",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    const { content: out, declared } = upsertPublishedPomDecls(content, [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0" }], RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core"]);
+    // Byte-identical except for the def version — the implementation line is never rewritten.
+    expect(out).toBe(content.replace('def jacksonCoreVersion = "2.22.4"', 'def jacksonCoreVersion = "2.23.0"'));
+    const again = upsertPublishedPomDecls(out, [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0" }], RUNTIME, false);
+    expect(again.content).toBe(out);
+    expect(again.declared).toEqual([]);
+  });
+
+  it("fresh insert uses val at column 0 for Kotlin DSL files with a version block", () => {
+    const content = 'val slf4j_version = "2.0.16"\n\ndependencies {\n}\n';
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, true);
+    expect(out).toContain('val jacksonCoreVersion = "2.22.4" // auto-bumper\n');
+    expect(out).toContain('    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+  });
+
+  it("normalizeManagedDeclLines migrates interleaved pairs into the top-level version block", () => {
+    const content = [
+      'def slf4j_version = "2.0.16"',
+      "",
+      "dependencies {",
+      '    def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    const first = normalizeManagedDeclLines(content, false);
+    expect(first.changed).toBe(true);
+    const expected = [
+      'def slf4j_version = "2.0.16"',
+      'def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      "",
+      "dependencies {",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    expect(first.content).toBe(expected);
+    const second = normalizeManagedDeclLines(first.content, false);
+    expect(second.changed).toBe(false);
+    expect(second.content).toBe(first.content);
+  });
+
+  it("normalizeManagedDeclLines puts legacy lines' defs into the top-level version block", () => {
+    const content = [
+      'def slf4j_version = "2.0.16"',
+      "",
+      "dependencies {",
+      "    implementation('com.fasterxml.jackson.core:jackson-core:2.22.4') // auto-bumper",
+      "}",
+      "",
+    ].join("\n");
+    const first = normalizeManagedDeclLines(content, false);
+    expect(first.changed).toBe(true);
+    const expected = [
+      'def slf4j_version = "2.0.16"',
+      'def jacksonCoreVersion = "2.22.4" // auto-bumper',
+      "",
+      "dependencies {",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    expect(first.content).toBe(expected);
+    const second = normalizeManagedDeclLines(first.content, false);
+    expect(second.changed).toBe(false);
+  });
+
+  it("applyBumps places the managed declaration variable in the top-level version block", () => {
+    withTempGradle(
+      [
+        "plugins {",
+        "    id 'java-library'",
+        "    id 'maven-publish'",
+        "}",
+        "",
+        'def slf4j_version = "2.0.16"',
+        'def logback_version = "1.5.30"',
+        "",
+        "dependencies {",
+        "    implementation 'org.slf4j:slf4j-api:' + slf4j_version",
+        "}",
+      ].join("\n"),
+      filePath => {
+        applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.21.5", configurations: ["runtimeClasspath"] }],
+        );
+        const content = readGradle(filePath);
+        // The def sits in the top-level version block at column 0…
+        expect(content).toContain('def logback_version = "1.5.30"\ndef jacksonCoreVersion = "2.22.4" // auto-bumper\n');
+        // …and dependencies{} carries only the variable-referencing implementation line — no def inside.
+        expect(content).toContain('    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+        const depsStart = content.indexOf("dependencies {");
+        expect(content.slice(depsStart)).not.toMatch(/^\s+def /m);
+      },
+    );
+  });
+
+  it("uses a disambiguated variable name when the user owns the base name", () => {
+    const content = 'def jacksonCoreVersion = "9.9"\n\ndependencies {\n}\n';
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, false);
+    expect(out).toContain('def jacksonCoreVersion = "9.9"'); // user def untouched
+    expect(out).toContain('def coreJacksonCoreVersion = "2.22.4" // auto-bumper');
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${coreJacksonCoreVersion}") // auto-bumper');
+  });
+
+  it("falls back to an inline literal when both variable name candidates are taken", () => {
+    const content = 'def jacksonCoreVersion = "9.9"\ndef coreJacksonCoreVersion = "8.8"\n\ndependencies {\n}\n';
+    const { content: out } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, false);
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:2.22.4") // auto-bumper');
+    expect(countOccurrences(out, "auto-bumper")).toBe(1); // no def line written
+  });
+
+  it("self-heals a broken variable reference into an inline literal without touching the user line above", () => {
+    const content = [
+      "dependencies {",
+      "    implementation('org.slf4j:slf4j-api:2.0.16')",
+      '    implementation("com.fasterxml.jackson.core:jackson-core:${missingVar}") // auto-bumper',
+      "}",
+      "",
+    ].join("\n");
+    const { content: out, declared } = upsertPublishedPomDecls(content, PINS.slice(0, 1), RUNTIME, false);
+    expect(declared).toEqual(["com.fasterxml.jackson.core:jackson-core"]);
+    expect(out).toContain("    implementation('org.slf4j:slf4j-api:2.0.16')"); // user line preserved
+    expect(out).toContain('implementation("com.fasterxml.jackson.core:jackson-core:2.22.4") // auto-bumper');
+    expect(out).not.toContain("missingVar");
+  });
+
+  it("normalizeManagedDeclLines converts legacy marked lines, preserving versions and order", () => {
+    const content = [
+      "dependencies {",
+      "    implementation('org.slf4j:slf4j-api:2.0.16')",
+      "    implementation('com.fasterxml.jackson.core:jackson-core:2.22.4') // auto-bumper",
+      "    implementation('tools.jackson.core:jackson-core:3.1.8') // auto-bumper",
+      "}",
+      "",
+    ].join("\n");
+    const first = normalizeManagedDeclLines(content, false);
+    expect(first.changed).toBe(true);
+    const slf4j = "    implementation('org.slf4j:slf4j-api:2.0.16')";
+    // Unmarked user lines stay byte-identical in place.
+    expect(first.content.indexOf(slf4j)).toBe(content.indexOf(slf4j));
+    // Versions and coordinate order preserved; both lines converted to variable form.
+    expect(first.content).toContain('"2.22.4"');
+    expect(first.content).toContain('"3.1.8"');
+    expect(first.content.indexOf("com.fasterxml")).toBeLessThan(first.content.indexOf("tools.jackson"));
+    expect(countOccurrences(first.content, 'implementation("com.fasterxml.jackson.core:jackson-core:${')).toBe(1);
+    expect(countOccurrences(first.content, 'implementation("tools.jackson.core:jackson-core:${')).toBe(1);
+    // Idempotent: nothing left to convert.
+    const second = normalizeManagedDeclLines(first.content, false);
+    expect(second.changed).toBe(false);
+    expect(second.content).toBe(first.content);
+  });
+
+  it("applyBumps re-bumps a managed variable-form pair without a shared-variable warning", () => {
+    withTempGradle(
+      [
+        "plugins {",
+        "    id 'java-library'",
+        "    id 'maven-publish'",
+        "}",
+        "",
+        GRADLE_MARKER_BEGIN,
+        "dependencies {",
+        "    constraints {",
+        "        implementation('com.fasterxml.jackson.core:jackson-core:2.22.4') { because 'CVE-2026-89425' }",
+        "    }",
+        "}",
+        GRADLE_MARKER_END,
+        "",
+        "dependencies {",
+        '    def jacksonCoreVersion = "2.22.4" // auto-bumper',
+        '    implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper',
+        "}",
+      ].join("\n"),
+      filePath => {
+        const result = applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.23.0", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.22.4", configurations: ["runtimeClasspath"] }],
+        );
+        const content = readGradle(filePath);
+        // The def moved to the new version; the implementation variable line is untouched.
+        expect(content).toContain('def jacksonCoreVersion = "2.23.0" // auto-bumper');
+        expect(content).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+        // The managed constraint was upgraded; the full GAV now appears exactly once (the constraint line).
+        expect(countOccurrences(content, "com.fasterxml.jackson.core:jackson-core:2.23.0")).toBe(1);
+        expect(content).not.toContain("2.22.4");
+        // Credited as a direct bump of our own declaration — no shared-variable warning.
+        expect(result.direct).toContain("com.fasterxml.jackson.core:jackson-core");
+        expect(result.warnings.some(w => w.includes("shared variable"))).toBe(false);
+      },
+    );
+  });
+
+  it("applyBumps declares pinned runtime packages explicitly for maven-publish projects", () => {
+    withTempGradle(
+      [
+        "plugins {",
+        "    id 'java-library'",
+        "    id 'maven-publish'",
+        "}",
+        "",
+        "dependencies {",
+        "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+        "}",
+      ].join("\n"),
+      filePath => {
+        const result = applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.21.5", configurations: ["runtimeClasspath"] }],
+        );
+        expect(result.constrained).toContain("com.fasterxml.jackson.core:jackson-core");
+        const content = readGradle(filePath);
+        // Managed constraint lands in the managed block…
+        expect(content).toContain(GRADLE_MARKER_BEGIN);
+        // …and the explicit declaration (def + variable pair) reaches the published POM.
+        expect(content).toContain('def jacksonCoreVersion = "2.22.4" // auto-bumper');
+        expect(content).toContain('implementation("com.fasterxml.jackson.core:jackson-core:${jacksonCoreVersion}") // auto-bumper');
+
+        // Second run with the same bump must not duplicate anything (the existing convention here:
+        // byte stability is not guaranteed — upsertManagedBlock normalizes surrounding whitespace
+        // once), and a third run reaches a fixed point.
+        const before = readGradle(filePath);
+        applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.22.4", configurations: ["runtimeClasspath"] }],
+        );
+        const afterSecond = readGradle(filePath);
+        expect(countOccurrences(afterSecond, GRADLE_MARKER_BEGIN)).toBe(1);
+        expect(countOccurrences(afterSecond, 'def jacksonCoreVersion = "2.22.4" // auto-bumper')).toBe(1);
+        // The full GAV now appears only in the managed block — the declaration line references the variable.
+        expect(countOccurrences(afterSecond, "com.fasterxml.jackson.core:jackson-core:2.22.4")).toBe(1);
+        applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.22.4", configurations: ["runtimeClasspath"] }],
+        );
+        expect(readGradle(filePath)).toBe(afterSecond);
+      },
+    );
+  });
+
+  it("applyBumps still declares a pin shadowed by the project's own force (published POM)", () => {
+    withTempGradle(
+      [
+        "plugins {",
+        "    id 'java-library'",
+        "    id 'maven-publish'",
+        "}",
+        "",
+        "configurations.all {",
+        "    resolutionStrategy {",
+        '        force "com.fasterxml.jackson.core:jackson-core:2.22.4"',
+        "    }",
+        "}",
+        "",
+        "dependencies {",
+        "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+        "}",
+      ].join("\n"),
+      filePath => {
+        const result = applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.22.4", configurations: ["runtimeClasspath"] }],
+        );
+        const content = readGradle(filePath);
+        // The managed pin is dropped as redundant against the user's force…
+        expect(result.warnings.some(w => w.includes("skipped managed pin com.fasterxml.jackson.core:jackson-core@2.22.4"))).toBe(true);
+        expect(result.constrained).not.toContain("com.fasterxml.jackson.core:jackson-core");
+        // …but a force never reaches the generated POM, so the explicit declaration is written and credited.
+        expect(result.direct).toContain("com.fasterxml.jackson.core:jackson-core");
+        expect(content).toContain('force "com.fasterxml.jackson.core:jackson-core:2.22.4"');
+        expect(countOccurrences(content, 'def jacksonCoreVersion = "2.22.4" // auto-bumper')).toBe(1);
+
+        // A second run must not duplicate the declaration.
+        applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.22.4", configurations: ["runtimeClasspath"] }],
+        );
+        expect(countOccurrences(readGradle(filePath), 'def jacksonCoreVersion = "2.22.4" // auto-bumper')).toBe(1);
+      },
+    );
+  });
+
+  it("applyBumps does not add explicit declarations without maven-publish", () => {
+    withTempGradle(
+      [
+        "plugins {",
+        "    id 'java-library'",
+        "}",
+        "",
+        "dependencies {",
+        "    implementation 'org.slf4j:slf4j-api:2.0.16'",
+        "}",
+      ].join("\n"),
+      filePath => {
+        applyBumps(
+          filePath,
+          [{ packageName: "com.fasterxml.jackson.core:jackson-core", targetVersion: "2.22.4", because: ["CVE-2026-89425"] }],
+          [],
+          null,
+          undefined,
+          [{ name: "com.fasterxml.jackson.core:jackson-core", version: "2.21.5", configurations: ["runtimeClasspath"] }],
+        );
+        const content = readGradle(filePath);
+        expect(content).not.toContain("// auto-bumper\n");
+      },
+    );
   });
 });

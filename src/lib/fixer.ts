@@ -46,6 +46,12 @@ export interface FixCandidate {
   sameMajorTarget?: string;
   /** Set when the co-versioned-family guard altered this candidate (clamped to the same line, or demoted to unfixable). */
   familyClamped?: string;
+  /**
+   * Published-POM exposure fix: the target is pinned at the locally resolved safe version and the
+   * candidate only exists so the coordinate gets declared in the build file — it never moves local
+   * resolution and must not join (or be dropped with) co-versioned family alignment.
+   */
+  pomExposureDecl?: boolean;
   /** Set when a coherent whole-family migration re-targeted this candidate (all family members pinned to one version). */
   familyMigrated?: string;
   /** Set when a consumer-variant swap (e.g. wiremock -> wiremock-jetty12) replaces this coordinate; same version, no findings of its own. */
@@ -158,7 +164,10 @@ export const COVERSIONED_FAMILIES: readonly CoversionedFamily[] = [
   { name: "jetty", prefixes: ["org.eclipse.jetty"] },
   { name: "netty", prefixes: ["io.netty"] },
   { name: "vertx", prefixes: ["io.vertx"] },
+  // Separate family on purpose: com.fasterxml (2.x) and tools.jackson (3.x) coexist in the same
+  // dependency graph, so cross-line clamping between them would drag one major line onto the other.
   { name: "jackson", prefixes: ["com.fasterxml.jackson"] },
+  { name: "jackson3", prefixes: ["tools.jackson"] },
   { name: "jaxb", prefixes: ["org.glassfish.jaxb"] },
   { name: "spring-framework", prefixes: ["org.springframework"], exact: true },
   { name: "spring-security", prefixes: ["org.springframework.security"], exact: true },
@@ -210,6 +219,11 @@ export function applyFamilyConsistency(
   const fixable: FixCandidate[] = [];
   const unfixable = plan.unfixable.slice();
   for (const c of plan.fixable) {
+    // Declaration-only exposure fixes never move local resolution — a family split is impossible.
+    if (c.pomExposureDecl) {
+      fixable.push(c);
+      continue;
+    }
     if (c.ecosystem === "maven" && c.isMajor && c.targetVersion !== null) {
       const fam = familyOf(c.packageName);
       if (fam) {
@@ -253,12 +267,18 @@ export interface FamilyBump {
   because: string[];
   isDowngrade?: boolean;
   installedVersion?: string;
+  /** Published-POM exposure declaration — excluded from family alignment entirely (see alignFamilyBumps). */
+  pomExposureDecl?: boolean;
 }
 
 /**
  * Pull every classpath sibling of a co-versioned family up to the highest planned fix.
  * A sibling that does not publish that version blocks the whole family move.
  * `published` false blocks; true or null (unknown) allows.
+ *
+ * Exposure-declaration bumps (`pomExposureDecl`) never participate: their target equals the
+ * locally resolved version, so they neither raise the family target nor need moving — and a
+ * sibling's blocker must not drop them, or the published-POM declaration is lost with the family.
  */
 export function alignFamilyBumps<T extends FamilyBump>(
   bumps: readonly T[],
@@ -267,9 +287,13 @@ export function alignFamilyBumps<T extends FamilyBump>(
 ): { bumps: T[]; warnings: string[] } {
   if (!classpath || classpath.length === 0 || bumps.length === 0) return { bumps: [...bumps], warnings: [] };
 
+  // Exposure declarations never move local resolution — keep them out of the family so a sibling
+  // blocker cannot drop them together with the family's real moves.
+  const exposureNames = new Set(bumps.filter(b => b.pomExposureDecl).map(b => b.packageName));
+
   const byFamily = new Map<string, T[]>();
   for (const bump of bumps) {
-    if (bump.isDowngrade) continue;
+    if (bump.isDowngrade || bump.pomExposureDecl) continue;
     const fam = familyOf(bump.packageName);
     if (!fam) continue;
     const list = byFamily.get(fam.name) ?? [];
@@ -286,6 +310,7 @@ export function alignFamilyBumps<T extends FamilyBump>(
     }
     const members = new Map<string, string>();
     for (const pkg of classpath) {
+      if (exposureNames.has(pkg.packageName)) continue; // declaration-only — never a move target or blocker
       if (familyOf(pkg.packageName)?.name === familyName) members.set(pkg.packageName, pkg.installedVersion);
     }
     for (const bump of familyBumps) {
@@ -513,6 +538,8 @@ function buildCandidate(pkgFindings: Finding[]): FixCandidate {
     introduced: lowestIntroduced(pkgFindings),
     preReleaseOnlyFix: target === null ? preReleaseOnlyFix(pkgFindings) : undefined,
     sameMajorTarget: crossMajor ? sameMajorTarget(pkgFindings) : undefined,
+    // All-exposure groups are declaration-only; a single real finding restores normal fix semantics.
+    pomExposureDecl: pkgFindings.every(f => f.bomPomExposure === true) ? true : undefined,
   };
 }
 

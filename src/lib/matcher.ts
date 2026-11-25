@@ -132,6 +132,31 @@ function matchesEcosystem(entry: any, ecosystem: string): boolean {
   return normalizedEcosystems.includes(ecosystem.toLowerCase());
 }
 
+/**
+ * Build a Finding for a package/version known to be affected by the advisory (caller-verified).
+ * Used for synthetic findings where the version was not resolved from the project's own classpath
+ * (e.g. BOM-managed versions that only reach a published artifact's POM). Null when the range
+ * check disagrees — defensive, should not happen for caller-verified versions.
+ */
+export function findingForVersion(entry: AdvisoryEntry, pkgName: string, version: string): Finding | null {
+  const result = checkAffected(pkgName, version, "maven", entry);
+  if (!result.isAffected) return null;
+  return {
+    id: entry.id,
+    aliases: entry.aliases || [],
+    ecosystem: "maven",
+    packageName: pkgName,
+    installedVersion: version,
+    vulnerableRange: result.range || `=${version}`,
+    fixedVersions: collectFixedVersions(entry, pkgName, "maven"),
+    lastAffected: result.lastAffected,
+    introduced: result.introduced,
+    severity: extractSeverity(entry),
+    summary: entry.summary || `${pkgName}@${version} has a known vulnerability`,
+    references: extractReferences(entry),
+  };
+}
+
 interface AffectedResult {
   isAffected: boolean;
   range?: string;

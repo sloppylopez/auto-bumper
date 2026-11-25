@@ -547,4 +547,62 @@ describe("alignFamilyBumps", () => {
     expect(result.warnings[0]).toContain("blocked");
     expect(result.warnings[0]).toContain("jetty-http");
   });
+
+  it("keeps an exposure declaration when a sibling blocks the family move", () => {
+    const result = alignFamilyBumps(
+      [
+        bump("com.fasterxml.jackson.core:jackson-databind", "2.22.4", "2.21.5"),
+        { ...bump("com.fasterxml.jackson.core:jackson-core", "2.22.3", "2.21.5"), pomExposureDecl: true },
+      ],
+      [
+        { packageName: "com.fasterxml.jackson.core:jackson-databind", installedVersion: "2.21.5" },
+        { packageName: "com.fasterxml.jackson.core:jackson-core", installedVersion: "2.21.5" },
+        { packageName: "com.fasterxml.jackson.core:jackson-annotations", installedVersion: "2.21.5" },
+      ],
+      // jackson-annotations publishes no 2.22.x patch release — it blocks the family move…
+      name => (name.endsWith("jackson-annotations") ? false : true),
+    );
+    expect(result.warnings.some(w => w.includes("blocked"))).toBe(true);
+    // …the real move is dropped with the family, but the declaration-only exposure bump survives:
+    // it never moves local resolution, so a sibling blocker must not take it down with them.
+    expect(result.bumps.map(b => b.packageName)).toEqual(["com.fasterxml.jackson.core:jackson-core"]);
+  });
+
+  it("keeps tools.jackson (3.x) in its own family, separate from com.fasterxml.jackson", () => {
+    expect(familyOf("tools.jackson.core:jackson-core")?.name).toBe("jackson3");
+    expect(familyOf("tools.jackson.core:jackson-databind")?.name).toBe("jackson3");
+    expect(familyOf("com.fasterxml.jackson.core:jackson-databind")?.name).toBe("jackson");
+  });
+
+  it("does not clamp a jackson3 bump onto com.fasterxml siblings on the classpath", () => {
+    const result = alignFamilyBumps(
+      [bump("tools.jackson.core:jackson-core", "3.1.8", "3.1.5")],
+      [
+        { packageName: "tools.jackson.core:jackson-core", installedVersion: "3.1.5" },
+        { packageName: "tools.jackson.core:jackson-databind", installedVersion: "3.1.5" },
+        { packageName: "com.fasterxml.jackson.core:jackson-core", installedVersion: "2.21.5" },
+      ],
+    );
+    const names = result.bumps.map(b => b.packageName).sort();
+    // The jackson3 sibling moves with the family; the 2.x line is untouched.
+    expect(names).toEqual(["tools.jackson.core:jackson-core", "tools.jackson.core:jackson-databind"]);
+    expect(result.bumps.every(b => b.targetVersion === "3.1.8")).toBe(true);
+  });
+
+  it("still aligns com.fasterxml siblings among themselves", () => {
+    const result = alignFamilyBumps(
+      [bump("com.fasterxml.jackson.core:jackson-core", "2.22.4", "2.21.5")],
+      [
+        { packageName: "com.fasterxml.jackson.core:jackson-core", installedVersion: "2.21.5" },
+        { packageName: "com.fasterxml.jackson.core:jackson-databind", installedVersion: "2.21.5" },
+        { packageName: "tools.jackson.core:jackson-core", installedVersion: "3.1.5" },
+      ],
+    );
+    const names = result.bumps.map(b => b.packageName).sort();
+    expect(names).toEqual([
+      "com.fasterxml.jackson.core:jackson-core",
+      "com.fasterxml.jackson.core:jackson-databind",
+    ]);
+    expect(result.bumps.every(b => b.targetVersion === "2.22.4")).toBe(true);
+  });
 });

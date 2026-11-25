@@ -10,7 +10,7 @@ import fs from "node:fs";
 import childProcess from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { defaultSpinnerFactory } from "../src/lib/spinner.ts";
+import { defaultSpinnerFactory, type Spinner } from "../src/lib/spinner.ts";
 import { runAutoBumperScan, normalizeCliPath, pathHint } from "../src/scan.ts";
 import { GRADLE_ALL_CONFIGURATIONS, detectGradlew, detectMaven, listNestedManifests, parseBuildGradleDirect, parsePomProperties, parsePomXmlDirect, windowsBatchLaunch } from "../src/lib/parse-lockfile.ts";
 import { buildFixPlan, familyOf, majorOf, packageAdvisoryEntries, pickSafeEscapeVersion, planFamilyMigrations, withDowngradeVersion, withNextFixVersion } from "../src/lib/fixer.ts";
@@ -18,9 +18,10 @@ import type { FixCandidate, FixPlan } from "../src/lib/fixer.ts";
 import { bumpApplyMethod, normalizeBumpApplyResult, type BumpApplyResult } from "../src/lib/apply-method.ts";
 import { companionExclusions } from "../src/lib/fix-bundles.ts";
 import { selectUnresolvableRollbacks } from "../src/lib/unresolvable.ts";
-import { buildVariantCandidates, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
-import { computeProtectedPins, fetchBomManagedVersions } from "../src/lib/bom-managed.ts";
-import { chooseCoveringPlatformVersion } from "../src/lib/platform-cover.ts";
+import { buildVariantCandidates, degradedRepoHosts, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, trippedRepoHosts, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
+import { computeProtectedPins, fetchBomManagedVersions, fetchBomManagedVersionsDeep } from "../src/lib/bom-managed.ts";
+import { applyBomPomFloors, findBomPomExposures } from "../src/lib/bom-pom-exposure.ts";
+import { lowestCoveringVersion } from "../src/lib/platform-cover.ts";
 import { compareMavenVersion, isVersionAffected, isVersionAffectedByAdvisories, matchVulnerabilities } from "../src/lib/matcher.ts";
 import {
   applyBumps as applyGradleBumps,
@@ -31,7 +32,9 @@ import {
   discardBackup as discardGradleBackup,
   findShadowedManagedPins,
   findStaleManagedPins,
+  maskManagedRegions,
   managedBecauseIds,
+  usesMavenPublish,
   parseUserForces,
   predictAlignedChecks,
   removeManagedPin as removeGradleManagedPin,
@@ -866,6 +869,165 @@ async function loadBomManagedMaps(projects: ProjectInfo[]): Promise<Map<string, 
   return maps;
 }
 
+/**
+ * The platform BOM whose managed versions govern a project's published POM: an explicit
+ * `platform("g:a:v")` / `enforcedPlatform(...)` call, or — for Spring Boot plugin projects whose
+ * platform line the detector can't parse (e.g. version built by string concatenation) — the
+ * spring-boot-dependencies BOM matching the plugin version, which the plugin imports itself.
+ */
+export function resolvePublishedPomPlatform(project: ProjectInfo): GradlePlatform | null {
+  try {
+    const platform = detectGradlePlatform(project.manifestPath);
+    if (platform) return platform;
+  } catch {
+    // Unreadable build file — no explicit platform.
+  }
+  const declared = declaredBoot(project);
+  return declared && declared.artifact === BOOT_BOM
+    ? { group: declared.group, artifact: declared.artifact, version: declared.version }
+    : null;
+}
+
+/** Runtime-classpath coordinates of one manifest. These are the packages a published POM can expose. */
+function runtimeClasspathCoords(packages: readonly PackageRef[], manifestPath: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const pkg of packages) {
+    if (pkg.manifestPath !== manifestPath) continue;
+    if (!pkg.configurations?.includes("runtimeClasspath")) continue;
+    if (seen.has(pkg.name)) continue;
+    seen.add(pkg.name);
+    out.push(pkg.name);
+  }
+  return out;
+}
+
+/**
+ * Deep BOM maps (root + imported nested BOMs) for Gradle projects that publish Maven artifacts —
+ * only those have a published-POM blind spot. Best-effort, cached per BOM version; skipped offline.
+ * The import walk stops once every declared and runtime coordinate missing from the flat map is covered.
+ */
+async function loadDeepBomMaps(
+  projects: ProjectInfo[],
+  packages: readonly PackageRef[],
+  onProgress?: (text: string) => void,
+): Promise<Map<string, Map<string, string>>> {
+  const maps = new Map<string, Map<string, string>>();
+  if (offlineFlag) return maps;
+  for (const project of projects) {
+    if (project.kind !== "gradle") continue;
+    let content: string;
+    try {
+      content = fs.readFileSync(project.manifestPath, "utf-8");
+    } catch {
+      continue;
+    }
+    if (!usesMavenPublish(content)) continue;
+    const platform = resolvePublishedPomPlatform(project);
+    if (!platform) continue;
+    // The platform coordinate is the BOM itself, not a member that lives in an imported BOM.
+    const declared = declaredBuildCoords(content).filter(coord => coord !== `${platform.group}:${platform.artifact}`);
+    const runtime = runtimeClasspathCoords(packages, project.manifestPath);
+    const flat = await fetchBomManagedVersions(project.manifestPath, platform.group, platform.artifact, platform.version);
+    const needed = new Set<string>();
+    if (flat) {
+      for (const coord of declared) if (!flat.has(coord)) needed.add(coord);
+      for (const coord of runtime) if (!flat.has(coord)) needed.add(coord);
+      if (needed.size === 0) {
+        maps.set(project.manifestPath, flat);
+        continue;
+      }
+    }
+    const major = majorOf(platform.version);
+    const deep = await fetchBomManagedVersionsDeep(project.manifestPath, platform.group, platform.artifact, platform.version, {
+      needed: flat ? needed : undefined,
+      onImport: (done, total) => onProgress?.(`${platform.artifact} ${major}.x, imported BOM ${done}/${total}`),
+    });
+    if (deep) maps.set(project.manifestPath, deep);
+  }
+  return maps;
+}
+
+/** Configurations whose declarations carry a coordinate into the published POM. Test/compile-only
+ *  configurations never reach it, nor do resolutionStrategy.force lines, excludes or comments —
+ *  those are build-time only and leave the BOM-managed version exposed downstream. */
+const DECLARING_CONFIG_RE = String.raw`(?<![\w.$-])(?:implementation|api|runtimeOnly|platform|enforcedPlatform)\s*(?:\(\s*)?["']`;
+
+/** group:artifact keys declared in a dependency configuration. Managed pins and force lines are not declarations. */
+export function declaredBuildCoords(content: string): string[] {
+  const masked = maskManagedRegions(content);
+  const re = new RegExp(`${DECLARING_CONFIG_RE}([^"']+)["']`, "g");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of masked.matchAll(re)) {
+    const raw = m[1] ?? "";
+    const split = raw.indexOf(":");
+    if (split <= 0 || split === raw.length - 1) continue;
+    const group = raw.slice(0, split);
+    const after = raw.slice(split + 1);
+    const next = after.indexOf(":");
+    const artifact = next === -1 ? after : after.slice(0, next);
+    if (!group || !artifact) continue;
+    const key = `${group}:${artifact}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
+/** True when the coordinate is declared as an actual dependency in (masked) build content — a
+ *  configuration call (`implementation "g:a"`, `api('g:a:v')`) or explicit BOM import, not merely
+ *  mentioned in a force line, exclude, comment or variable definition. */
+export function coordDeclared(content: string, coord: string): boolean {
+  const idx = coord.indexOf(":");
+  if (idx <= 0 || idx === coord.length - 1) return false;
+  const escaped = coord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${DECLARING_CONFIG_RE}${escaped}(?![\\w.-])`).test(content);
+}
+
+/**
+ * Append published-POM blind-spot findings to an aggregate scan result (maven-publish projects only)
+ * and return fix-target floors: the locally resolved safe version per exposed package, which must not
+ * be downgraded by the advisory-derived target for the BOM-managed version.
+ */
+async function attachBomPomExposures(
+  projects: ProjectInfo[],
+  findings: Finding[],
+  packages: PackageRef[],
+  advisories: readonly AdvisoryEntry[],
+  onProgress?: (text: string) => void,
+): Promise<Map<string, string>> {
+  const floors = new Map<string, string>();
+  for (const [manifestPath, deepBom] of await loadDeepBomMaps(projects, packages, onProgress)) {
+    let content: string;
+    try {
+      content = fs.readFileSync(manifestPath, "utf-8");
+    } catch {
+      continue;
+    }
+    // Managed pins are build-time only — a coordinate pinned in the managed block is NOT declared.
+    const masked = maskManagedRegions(content);
+    const declaredCoords = new Set<string>();
+    for (const coord of deepBom.keys()) if (coordDeclared(masked, coord)) declaredCoords.add(coord);
+    const runtimePackages = new Map<string, string>();
+    for (const p of packages) {
+      if (p.manifestPath !== manifestPath || !p.configurations?.includes("runtimeClasspath")) continue;
+      runtimePackages.set(p.name, p.version);
+    }
+    const exposures = findBomPomExposures(deepBom, advisories, declaredCoords, runtimePackages);
+    if (exposures.findings.length > 0 && outputFormat !== "json") {
+      for (const f of exposures.findings) console.log(`  ~ published-POM exposure: ${f.packageName} — BOM-managed ${f.installedVersion} is vulnerable; local classpath resolves the safe version`);
+    }
+    findings.push(...exposures.findings);
+    for (const [pkg, floor] of exposures.floors) {
+      const prev = floors.get(pkg);
+      if (!prev || compareMavenVersion(floor, prev) > 0) floors.set(pkg, floor);
+    }
+  }
+  return floors;
+}
+
 /** Per-project protected pins: stale managed pins whose removal would reintroduce a known vulnerability. */
 export function computeProtectedPinsByProject(projects: ProjectInfo[], bomMaps: Map<string, Map<string, string>>, advisories: readonly AdvisoryEntry[]): Map<string, Map<string, StaleManagedPin>> {
   const out = new Map<string, Map<string, StaleManagedPin>>();
@@ -1014,6 +1176,7 @@ function mapBumps(approved: FixCandidate[]): BumpRequest[] {
     ecosystem: c.ecosystem,
     isDowngrade: c.isDowngrade === true,
     installedVersion: c.installedVersion,
+    pomExposureDecl: c.pomExposureDecl,
   }));
 }
 
@@ -1258,6 +1421,8 @@ interface FixLoopContext {
   lockUnsynced: boolean;
   /** True when a Java tree or the GHSA cache was missing, so a zero-finding result is not clean. */
   incompleteScan: boolean;
+  /** Live spinner for the post-scan planning window (BOM maps → candidate analysis); null outside it. */
+  planSpinner: Spinner | null;
 }
 
 /** Example manifest names for the "no projects found" error (per ecosystem filter). */
@@ -1796,7 +1961,11 @@ async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCa
     }
     return pending;
   };
+  // The planning spinner dies when a note line is printed and resumes on the next text change.
+  const spin = (text: string) => { if (ctx.planSpinner) ctx.planSpinner.text = text; };
+
   await promoteLastAffectedFixes(plan, ctx.projects, advisories, versionsFor);
+  spin("Analyzing fix candidates…"); // resumes if the promotion notes above printed
   await promoteDowngradeFixes(plan, ctx.projects, advisories, versionsFor, classpath);
   ctx.lastFamilyMigrations = await applyFamilyMigrations(plan, ctx.projects, advisories, versionsFor, classpath, scan.findings, scan.packages);
   plan.renames = expandRenameBundle(plan.renames, scan.packages);
@@ -1825,6 +1994,7 @@ async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCa
   }
   if (excludeGateWarnings.length > 0) ctx.lastHealthWarnings.push(...excludeGateWarnings);
 
+  spin("Filtering candidates…"); // resumes if the health/exclude-gate notes above printed
   const { approved, skipped } = await filterByMajorGate(plan.fixable);
   ctx.allSkippedMajors.push(...skipped);
   const { approved: approvedRenames, skipped: skippedRenames } = await filterByRenameGate(plan.renames);
@@ -1838,6 +2008,7 @@ async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCa
   if (effectiveRenames.length === 0) {
     effectiveRenames = dropUnresolvable(renamesForMixedClasspathCompletion(approvedRenames, scan.packages), ctx.sessionUnresolvable);
   }
+  spin("Checking published releases…"); // resumes if the skip/drop notes above printed
   const unpublished = await dropUnpublishedTargets(effectiveApproved, ctx.projects, scan.findings);
   effectiveApproved = unpublished.kept;
   ctx.allSkippedUnpublished.push(...unpublished.skipped);
@@ -2200,28 +2371,22 @@ async function resolveBootBump(project: ProjectInfo, bumps: BumpRequest[]): Prom
   for (const version of [...listed].sort((a, b) => compareMavenVersion(a, b))) {
     if (compareMavenVersion(version, declared.version) <= 0) continue;
     if (!allowMajor && majorOf(version) !== majorOf(declared.version)) continue;
+    // Pre-releases are never platform targets — an RC BOM is not a production fix.
+    if (isPreReleaseOrSnapshot(version)) continue;
     candidates.push(version);
     if (candidates.length >= BOOT_VERSION_CAP) break;
   }
-  for (const version of candidates) {
-    const managed = await fetchBomManagedVersions(project.manifestPath, BOOT_GROUP, BOOT_BOM, version);
-    const chosen = chooseCoveringPlatformVersion(
-      declared.version,
-      [version],
-      requirements,
-      () => managed,
-      allowMajor,
-    );
-    if (!chosen) continue;
-    return {
-      group: declared.group,
-      artifact: declared.artifact,
-      fromVersion: declared.version,
-      toVersion: chosen,
-      coveredPackages: requirements.map(req => req.packageName),
-    };
-  }
-  return null;
+  const chosen = await lowestCoveringVersion(candidates, requirements, version =>
+    fetchBomManagedVersions(project.manifestPath, BOOT_GROUP, BOOT_BOM, version),
+  );
+  if (!chosen) return null;
+  return {
+    group: declared.group,
+    artifact: declared.artifact,
+    fromVersion: declared.version,
+    toVersion: chosen,
+    coveredPackages: requirements.map(req => req.packageName),
+  };
 }
 
 /**
@@ -2387,6 +2552,8 @@ async function runFinalScan(ctx: FixLoopContext): Promise<{ findings: Finding[];
     }
     if (result.incomplete) ctx.incompleteScan = true;
   }
+  // The final report must include published-POM blind-spot findings even when the local scan is clean.
+  await attachBomPomExposures(ctx.projects, findings, packages, advisories);
   if (ctx.lockUnsynced) {
     console.log("  Lockfile was not updated. Final check uses the lockfile, not the manifest.");
     return { findings, packages, unresolved };
@@ -2680,6 +2847,7 @@ async function main() {
     findingCountHistory: [],
     lockUnsynced: false,
     incompleteScan: false,
+    planSpinner: null,
   };
 
   // Prune stale backups left by earlier runs: if the manifest has since diverged from its .bak,
@@ -2691,8 +2859,21 @@ async function main() {
   while (ctx.iteration < maxIterations) {
     ctx.iteration++;
     const scan = await runScanPass(ctx);
+    // The planning window is network-heavy and otherwise silent (BOM maps, published-release checks,
+    // family analysis) — keep a live line so a slow link does not look like a hang.
+    ctx.planSpinner = defaultSpinnerFactory("Planning fixes…").start();
     await rollBackUnresolvable(selectUnresolvableRollbacks(ctx.allApplied, scan.unresolved, scan.packages), projects, ctx.allApplied, ctx.appliedKeys, ctx.allSkippedUnresolvable, ctx.sessionUnresolvable);
+
+    // Published-POM blind spot: maven-publish projects carry the platform BOM's version into their
+    // generated POM for every undeclared package — invisible to the local classpath scan, visible
+    // to artifact scanners (Snyk). Derive synthetic findings + fix-target floors before planning.
+    ctx.planSpinner.text = "Checking published POM exposures…";
+    const bomPomFloors = await attachBomPomExposures(projects, scan.findings, scan.packages, scan.advisories, text => {
+      if (ctx.planSpinner) ctx.planSpinner.text = text;
+    });
+
     const latestCandidates = await buildLatestForProjects(ctx, scan.packages);
+    ctx.planSpinner.text = "Loading platform BOM…";
     const bomMaps = await loadBomManagedMaps(projects);
     const protectedByProject = computeProtectedPinsByProject(projects, bomMaps, scan.advisories);
     if (outputFormat !== "json") {
@@ -2700,6 +2881,7 @@ async function main() {
         for (const [pkg, st] of pins) console.log(`  ~ keeping pin ${pkg}@${st.version} — BOM-managed ${st.bomVersion} is still vulnerable; dropping it would reintroduce the finding`);
       }
     }
+    ctx.planSpinner.text = "Cleaning up stale pins…"; // resumes if the pin notes above interrupted it
     const cleanedStalePins = await cleanupStaleBomPins(projects, bomMaps, protectedByProject);
 
     // A pin dropped this iteration can expose a finding the pre-cleanup scan did not see — rescan first.
@@ -2707,9 +2889,19 @@ async function main() {
 
     const currentSig = findingSignature(scan.findings);
     ctx.findingCountHistory.push(scan.findings.length);
-    if (loopStopped(ctx, scan.findings.length, currentSig, true)) break;
+    if (loopStopped(ctx, scan.findings.length, currentSig, true)) { ctx.planSpinner.stop(); break; }
 
+    ctx.planSpinner.text = "Analyzing fix candidates…";
     const pass = await buildPassPlan(ctx, scan, latestCandidates);
+    ctx.planSpinner.stop();
+    ctx.planSpinner = null;
+    // A repository host that timed out during planning is temporarily skipped (re-probed every minute) — say so once.
+    if (outputFormat !== "json") {
+      for (const host of trippedRepoHosts()) logTone(`  ! ${host} unresponsive (network timeouts) — temporarily skipped; re-probed every minute until it recovers`, "33");
+      for (const host of degradedRepoHosts()) logTone(`  ! ${host} responding slowly — temporarily skipped in favor of faster repositories; re-probed every minute until it recovers`, "33");
+    }
+    // Never downgrade a locally-safe version to the advisory's minimal fix for the BOM-managed one.
+    pass.effectiveApproved = applyBomPomFloors(pass.effectiveApproved, bomPomFloors);
     const nothingToApply = pass.effectiveApproved.length === 0 && pass.effectiveRenames.length === 0 && pass.effectiveExcludes.length === 0;
     if (nothingToApply) {
       // Pin cleanup rewrote a manifest this iteration — the scan predates it, so rescan once for a

@@ -27,6 +27,11 @@ import {
 const MARKER_BEGIN = GRADLE_MARKER_BEGIN;
 const MARKER_END = GRADLE_MARKER_END;
 
+/** True when the build publishes a Maven artifact (maven-publish plugin or publishing {} block) — its generated POM is consumed downstream. */
+export function usesMavenPublish(content: string): boolean {
+  return /maven-publish/.test(content) || /\bpublishing\s*\{/.test(content);
+}
+
 export interface BumpRequest {
   /** Maven coordinates: "group:artifact" */
   packageName: string;
@@ -39,6 +44,8 @@ export interface BumpRequest {
   isDowngrade?: boolean;
   /** Installed version reported by the scan, when known; used for minor-line policy decisions. */
   installedVersion?: string;
+  /** Published-POM exposure declaration — never skipped by BOM cross-minor logic (target = local version). */
+  pomExposureDecl?: boolean;
 }
 
 export interface RenameRequest {
@@ -200,23 +207,30 @@ function rewriteSharedVariable(
   const varRef = varRefRe.exec(content);
   if (!varRef) return { content, changed: false };
   const varName = varRef[1]!;
-  const defRe = new RegExp(String.raw`((?:def|val)\s+${escapeRegex(varName)}\s*=\s*["'])([^"']+)(["'])`);
+  // The match extends to the end of the line so a managed declaration (marked `// auto-bumper`)
+  // can be recognized and its tail re-emitted on rewrite.
+  const defRe = new RegExp(String.raw`((?:def|val)\s+${escapeRegex(varName)}\s*=\s*["'])([^"']+)(["'])([^\n]*)`);
   let variableBumped = false;
+  let managedDef = false;
   if (!defRe.test(content)) {
     warnings.push(
       `${packageName}: version variable \${${varName}} not defined as \`def\` in this file — falling back to constraint`,
     );
     return { content, changed: false };
   }
-  const next = content.replace(defRe, (m, pre, oldVer, close) => {
+  const next = content.replace(defRe, (m, pre, oldVer, close, rest) => {
+    if (/auto-bumper/.test(rest ?? "")) managedDef = true;
     if (compareMavenVersion(oldVer, targetVersion) >= 0) return m;
     variableBumped = true;
-    return `${pre}${targetVersion}${close}`;
+    return `${pre}${targetVersion}${close}${rest}`;
   });
   // Only report a shared-variable bump when the def actually moved — otherwise the managed
-  // pin is what enforces the version and "bumped" would misreport a no-op.
+  // pin is what enforces the version and "bumped" would misreport a no-op. Managed per-entry
+  // defs are never shared, so their re-bump reports nothing extra (same as the old inline form).
   if (variableBumped) {
-    warnings.push(`${packageName}: bumped via shared variable \${${varName}} — other deps using it move too`);
+    if (!managedDef) {
+      warnings.push(`${packageName}: bumped via shared variable \${${varName}} — other deps using it move too`);
+    }
     return { content: next, changed: true };
   }
   return { content: next, changed: false };
@@ -1772,6 +1786,397 @@ export function withEffectiveVersion(content: string, bump: BumpRequest): BumpRe
   return bump;
 }
 
+/** Mask auto-bumper managed regions so declaration detection ignores pin lines. */
+export function maskManagedRegions(content: string): string {
+  let masked = content;
+  for (const region of [...findManagedBlocks(content)].sort((a, b) => b.begin - a.begin)) {
+    masked = masked.slice(0, region.begin) + " ".repeat(region.end + region.endLen - region.begin) + masked.slice(region.end + region.endLen);
+  }
+  return masked;
+}
+
+/** Dependency-declaration configurations — the only contexts whose coordinate reaches the published POM. */
+const DECLARING_CONFIG_RE = /\b(?:enforcedPlatform|platform|api|implementation|runtimeOnly|compileOnly|testImplementation|testRuntimeOnly|testCompileOnly|annotationProcessor)\s*(?:\(\s*)?$/;
+
+/** True when a quoted coordinate starting at `start` sits directly after a dependency declaration (not force/exclude/constraint). */
+function inDeclaringContext(masked: string, start: number): boolean {
+  return DECLARING_CONFIG_RE.test(masked.slice(Math.max(0, start - 80), start));
+}
+
+/**
+ * Version declared outside the managed block (literal coordinate, version variable, or map style)
+ * inside a dependency declaration. Null when undeclared. Force/exclude lines are build-time only —
+ * they never reach the published POM, so they must not count as a declaration here.
+ */
+function declaredOutsideManagedVersion(content: string, group: string, artifact: string): string | null {
+  // Our own marked declaration lines are under our control — they must not count as a user
+  // declaration, or an in-place version update of the line would be skipped forever.
+  const masked = maskManagedRegions(content).replace(
+    /^\s*implementation\([^\n]*\/\/\s*auto-bumper[^\n]*$/gm,
+    m => " ".repeat(m.length),
+  );
+  const g = escapeRegex(group);
+  const a = escapeRegex(artifact);
+
+  const varRefRe = new RegExp(String.raw`["']${g}:${a}:\$\{(\w+)\}["']`, "g");
+  for (let m = varRefRe.exec(masked); m !== null; m = varRefRe.exec(masked)) {
+    if (!inDeclaringContext(masked, m.index)) continue;
+    const defM = new RegExp(
+      String.raw`(?:(?:def|final\s+)?(?:String|int|Integer|Long|Float|Double)\s+)?${escapeRegex(m[1]!)}\s*=\s*["']([^"']+)["']`,
+    ).exec(masked);
+    if (defM?.[1]) return defM[1];
+  }
+
+  const litRe = new RegExp(String.raw`["']${g}:${a}:([^"'\s$][^"'\s]*)["']`, "g");
+  for (let m = litRe.exec(masked); m !== null; m = litRe.exec(masked)) {
+    if (!inDeclaringContext(masked, m.index)) continue;
+    return m[1];
+  }
+
+  const mapLit = new RegExp(
+    String.raw`group\s*[:=]\s*(["'])${g}\2\s*,\s*name\s*[:=]\s*(["'])${a}\3\s*,\s*version\s*[:=]\s*(["'])[^"']+(["'])`,
+  ).exec(masked);
+  if (mapLit?.[4] && inDeclaringContext(masked, mapLit.index)) return mapLit[4];
+
+  return null;
+}
+
+/** Index of the brace matching the `{` at openIdx, skipping string literals and line comments. -1 when unbalanced. */
+function matchBrace(content: string, openIdx: number): number {
+  let depth = 0;
+  let i = openIdx;
+  while (i < content.length) {
+    const ch = content[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < content.length && content[i] !== quote) {
+        if (content[i] === "\\") i++;
+        i++;
+      }
+      i++; // closing quote
+      continue;
+    }
+    if (ch === "/" && content[i + 1] === "/") {
+      const nl = content.indexOf("\n", i);
+      i = nl === -1 ? content.length : nl + 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/** Insertion point (just before the closing brace) of the first `dependencies {` block outside managed regions. Null when absent. */
+function findDependenciesBlockInsertPoint(content: string): number | null {
+  const masked = maskManagedRegions(content);
+  const re = /\bdependencies\s*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(masked)) !== null) {
+    const openIdx = content.indexOf("{", m.index);
+    if (openIdx === -1) continue;
+    const closeIdx = matchBrace(content, openIdx);
+    if (closeIdx !== -1) return closeIdx;
+  }
+  return null;
+}
+
+/** camelCase of a Maven name part: "spring-aop" -> "springAop", "txw2" -> "txw2". */
+function camelCasePart(s: string): string {
+  const parts = s.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return parts.map((p, i) => (i === 0 ? p.toLowerCase() : p[0]!.toUpperCase() + p.slice(1))).join("");
+}
+
+/** True when `name` is assigned anywhere in the file (def/val/typed/bare assignment) or already used this pass. */
+function nameTaken(content: string, used: ReadonlySet<string>, name: string): boolean {
+  if (used.has(name)) return true;
+  const re = new RegExp(
+    String.raw`(?:^|[\s;{])(?:def\s+|val\s+|(?:final\s+)?(?:String|int|Integer|Long|Float|Double)\s+)?${escapeRegex(name)}\s*=`,
+  );
+  return re.test(content);
+}
+
+/** Deterministic per-entry variable name; null when both candidates are taken (caller falls back to inline literal). */
+function managedDeclVarName(content: string, used: ReadonlySet<string>, group: string, artifact: string): string | null {
+  const base = camelCasePart(artifact) + "Version";
+  if (!nameTaken(content, used, base)) return base;
+  const seg = camelCasePart(group.split(".").pop() ?? "");
+  const alt = (seg ? seg[0]!.toLowerCase() + seg.slice(1) : "") + base[0]!.toUpperCase() + base.slice(1);
+  if (!nameTaken(content, used, alt)) return alt;
+  return null;
+}
+
+/**
+ * End offset of the largest run of top-level version-variable lines — `def name = "v"` /
+ * `val name = "v"` at column 0, the block a Gradle script keeps its version constants in. Blank
+ * and comment lines between variable lines stay part of the run, so a documented block reads as
+ * one run. Returns the offset just after the last variable line's newline — the insertion point
+ * for a new column-0 def — or null when the file has no such line. Column 0 is required: only
+ * top-level defs are visible from a later `dependencies {}` block.
+ */
+function findVersionVarsBlockEnd(content: string): number | null {
+  // Horizontal-only whitespace before an optional same-line comment: a \s* there would cross the
+  // newline and swallow a following comment line into the match.
+  const lineRe = new RegExp(String.raw`^(?:def|val)\s+[A-Za-z_$][\w$]*\s*=\s*(["'])[^"'\n]*\1[ \t]*(?://[^\n]*)?\r?$`, "gm");
+  const lines: { start: number; end: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = lineRe.exec(content)) !== null) {
+    // m[0] stops before the line's newline ($ does not consume it) — end is just past it.
+    const nl = content.indexOf("\n", m.index);
+    lines.push({ start: m.index, end: nl === -1 ? content.length : nl + 1 });
+  }
+  if (lines.length === 0) return null;
+  // Group into runs: a gap between consecutive variable lines is bridgeable when it holds only
+  // blank/comment lines. Keep the longest run (most variable lines); ties keep the first.
+  let bestEnd = -1;
+  let bestCount = 0;
+  let runEnd = -1;
+  let runCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (i > 0) {
+      const gap = content.slice(lines[i - 1]!.end, line.start);
+      const bridged = gap.split("\n").every(l => l.trim() === "" || l.trim().startsWith("//"));
+      runCount = bridged ? runCount + 1 : 1;
+    } else {
+      runCount = 1;
+    }
+    runEnd = line.end;
+    if (runCount > bestCount) {
+      bestEnd = runEnd;
+      bestCount = runCount;
+    }
+  }
+  return bestEnd >= 0 ? bestEnd : null;
+}
+
+/**
+ * Upsert one explicit `implementation` declaration for a published-POM pin. Every managed
+ * declaration references a dedicated per-entry version variable: when the file keeps its version
+ * constants in a top-level block (a run of column-0 `def name = "v"` lines), the `def` lives there
+ * and a single `implementation("g:a:${name}")` line sits in the first dependencies block; without
+ * such a block the def sits directly above its impl instead. Both forms are double-quoted and
+ * marked with a trailing comment. A version move touches only the def (idempotent when at/above
+ * target); a legacy inline marked line moves to variable form when the version moves; broken
+ * pairs self-heal to an inline literal. Never rewrites user lines.
+ */
+function upsertPublishedDecl(
+  content: string,
+  group: string,
+  artifact: string,
+  version: string,
+  kotlin: boolean,
+  used: Set<string>,
+): { content: string; changed: boolean } {
+  const g = escapeRegex(group);
+  const a = escapeRegex(artifact);
+  const kw = kotlin ? "val" : "def";
+
+  // Match against masked content: a constraint line inside the managed block looks exactly like
+  // `implementation("g:a:v")` and would otherwise be mistaken for a user declaration. Masking is
+  // length-preserving, so the match offsets apply to `content` unchanged. Group 3 matches both a
+  // literal version and a `${name}`/`$name` reference.
+  const existingRe = new RegExp(String.raw`^(\s*)implementation\(\s*(["'])${g}:${a}:([^"'\s]+)\2\s*\)([^\n]*)$`, "m");
+  const m = existingRe.exec(maskManagedRegions(content));
+  if (m) {
+    const comment = m[4] ?? "";
+    if (!/auto-bumper/.test(comment)) return { content, changed: false }; // user line — leave untouched
+    const varM = /^\$\{?(\w+)\}$/.exec(m[3]!);
+    if (varM) {
+      const varName = varM[1]!;
+      // Our marked def for this variable, anywhere in the file — the upper top-level version
+      // block or a legacy pair above the impl. Group 1 spans indent through the opening quote,
+      // so its length is the version's offset: a version move rewrites only that substring
+      // (quotes/comment untouched).
+      const defRe = new RegExp(
+        String.raw`^(\s*(?:def|val)\s+${escapeRegex(varName)}\s*=\s*(["']))([^"'\n]*)(\2)[ \t]*\/\/[ \t]*auto-bumper[^\n]*\r?$`,
+        "m",
+      );
+      const defM = defRe.exec(content);
+      if (defM) {
+        // Our own variable: byte-stable when at/above target; a version move touches only the def.
+        if (compareMavenVersion(defM[3]!, version) >= 0) return { content, changed: false };
+        const vStart = defM.index + defM[1]!.length;
+        return { content: content.slice(0, vStart) + version + content.slice(vStart + defM[3]!.length), changed: true };
+      }
+      // No marked def for this variable (deleted or broken): rewrite our impl line as an inline
+      // literal. A marked def directly above is part of the same broken pair — drop it too; a
+      // user line above is left untouched.
+      const prevStart = m.index <= 1 ? -1 : content.lastIndexOf("\n", m.index - 2) + 1;
+      const prevLine = prevStart < 0 ? "" : content.slice(prevStart, m.index);
+      const inlineLine = `${m[1]}implementation("${group}:${artifact}:${version}") // auto-bumper`;
+      if (/^\s*(?:def|val)\s+\w+\s*=\s*["'][^"'\n]*["']\s*\/\/\s*auto-bumper[^\n]*\n?$/.test(prevLine)) {
+        return { content: content.slice(0, prevStart) + inlineLine + content.slice(m.index + m[0].length), changed: true };
+      }
+      return { content: content.slice(0, m.index) + inlineLine + content.slice(m.index + m[0].length), changed: true };
+    }
+    // Legacy inline literal from an older run.
+    if (compareMavenVersion(m[3]!, version) >= 0) return { content, changed: false }; // already at/above target
+    const name = managedDeclVarName(content, used, group, artifact);
+    if (name === null) {
+      const line = `${m[1]}implementation("${group}:${artifact}:${version}")${comment.trim() ? ` ${comment.trim()}` : " // auto-bumper"}`;
+      return { content: content.slice(0, m.index) + line + content.slice(m.index + m[0].length), changed: true };
+    }
+    used.add(name);
+    const trailing = comment.trim() ? ` ${comment.trim()}` : " // auto-bumper";
+    const pair = `${m[1]}${kw} ${name} = "${version}" // auto-bumper\n${m[1]}implementation("${group}:${artifact}:\${${name}}")${trailing}`;
+    return { content: content.slice(0, m.index) + pair + content.slice(m.index + m[0].length), changed: true };
+  }
+
+  const insertAt = findDependenciesBlockInsertPoint(content);
+  if (insertAt === null) return { content, changed: false }; // no dependencies block — nothing to attach the declaration to
+  const name = managedDeclVarName(content, used, group, artifact);
+  if (name === null) {
+    const line = `    implementation("${group}:${artifact}:${version}") // auto-bumper\n`;
+    return { content: content.slice(0, insertAt) + line + content.slice(insertAt), changed: true };
+  }
+  used.add(name);
+  const blockEnd = findVersionVarsBlockEnd(content);
+  if (blockEnd === null) {
+    // No top-level version block: keep the def adjacent to its impl inside dependencies{}.
+    const pair = `    ${kw} ${name} = "${version}" // auto-bumper\n    implementation("${group}:${artifact}:\${${name}}") // auto-bumper`;
+    return { content: content.slice(0, insertAt) + pair + "\n" + content.slice(insertAt), changed: true };
+  }
+  // The project keeps its version constants in a top-level block — the def goes there (column 0)
+  // and a single impl line stays in dependencies{}; no interleaved pair. Apply inserts
+  // back-to-front so the first offset stays valid.
+  const lead = blockEnd >= content.length && !content.endsWith("\n") ? "\n" : "";
+  const defLine = `${lead}${kw} ${name} = "${version}" // auto-bumper\n`;
+  const implLine = `    implementation("${group}:${artifact}:\${${name}}") // auto-bumper\n`;
+  if (blockEnd <= insertAt) {
+    let out = content.slice(0, insertAt) + implLine + content.slice(insertAt);
+    return { content: out.slice(0, blockEnd) + defLine + out.slice(blockEnd), changed: true };
+  }
+  let out = content.slice(0, blockEnd) + defLine + content.slice(blockEnd);
+  out = out.slice(0, insertAt) + implLine + out.slice(insertAt);
+  return { content: out, changed: true };
+}
+
+/**
+ * Explicit dependency declarations for maven-publish projects. Managed constraints and forces are
+ * build-time only — the generated POM carries the platform BOM's version for any package the
+ * project does not declare, so a vulnerable BOM pin reaches downstream consumers even when this
+ * project's own classpath is safe (Snyk scans the published artifact; the local scan does not).
+ * Declares each pinned runtime-classpath package at its effective version, marked with a trailing
+ * comment for idempotency. Returns the new content plus the packages whose declaration line was
+ * written or updated this call (`declared`) — credit only real writes. Pure over content — unit-testable.
+ */
+export function upsertPublishedPomDecls(
+  content: string,
+  pins: readonly { packageName: string; targetVersion: string }[],
+  runtimeNames: ReadonlySet<string>,
+  kotlin: boolean,
+): { content: string; declared: string[] } {
+  if (runtimeNames.size === 0 || pins.length === 0) return { content, declared: [] };
+  const declared: string[] = [];
+  const used = new Set<string>();
+  let out = content;
+  for (const pin of [...pins].sort((a, b) => a.packageName.localeCompare(b.packageName))) {
+    if (!runtimeNames.has(pin.packageName)) continue;
+    const [group, artifact] = pin.packageName.split(":");
+    if (!group || !artifact) continue;
+    if (declaredOutsideManagedVersion(out, group, artifact) !== null) continue; // declaration already reaches the POM
+    const r = upsertPublishedDecl(out, group, artifact, pin.targetVersion, kotlin, used);
+    if (r.changed) declared.push(pin.packageName);
+    out = r.content;
+  }
+  return { content: out, declared };
+}
+
+/**
+ * Converge auto-bumper marked declaration lines to the canonical form: a per-entry version
+ * variable in the project's top-level version block (column-0 `def name = "v" // auto-bumper`)
+ * referenced from a single `implementation("g:a:${name}") // auto-bumper` line. Migrates legacy
+ * inline literal lines (older runs) and interleaved def+impl pairs to that form when the file has
+ * a top-level version block; without one, legacy lines become adjacent pairs instead and existing
+ * pairs stay put. Preserves versions and order; lines inside managed blocks are never rewritten.
+ * Idempotent: a second call finds nothing to convert. Pure over content — unit-testable.
+ */
+export function normalizeManagedDeclLines(content: string, kotlin: boolean): { content: string; changed: boolean } {
+  const kw = kotlin ? "val" : "def";
+  const regions = findManagedBlocks(content);
+
+  // Legacy inline marked literal lines (variable references do not match the version class).
+  const re = new RegExp(
+    String.raw`^(\s*)implementation\(\s*(["'])([^"'\s]+):([^"'\s]+):([^"'\s$][^"'\s]*)\2[ \t]*\)[ \t]*\/\/[ \t]*auto-bumper[^\n]*$`,
+    "gm",
+  );
+  const legacy: { index: number; end: number; indent: string; group: string; artifact: string; version: string }[] = [];
+  for (const m of content.matchAll(re)) {
+    if (regions.some(r => m.index >= r.begin && m.index < r.end + r.endLen)) continue; // inside a managed block — never rewrite
+    legacy.push({ index: m.index, end: m.index + m[0].length, indent: m[1]!, group: m[3]!, artifact: m[4]!, version: m[5]! });
+  }
+
+  // Interleaved marked pairs: a marked def directly above a marked impl referencing it.
+  const pairDefRe = new RegExp(
+    String.raw`^(\s*)((?:def|val))\s+(\w+)\s*=\s*(["'])[ \t]*([^"'\n]*)\4[ \t]*\/\/[ \t]*auto-bumper[^\n]*\r?\n?`,
+    "gm",
+  );
+  const pairs: { start: number; end: number; defKw: string; name: string; version: string }[] = [];
+  for (const dm of content.matchAll(pairDefRe)) {
+    if (regions.some(r => dm.index >= r.begin && dm.index < r.end + r.endLen)) continue;
+    const nextStart = dm.index + dm[0].length; // dm[0] includes the def line's trailing newline
+    const nextEnd = content.indexOf("\n", nextStart);
+    const nextLine = content.slice(nextStart, nextEnd === -1 ? content.length : nextEnd);
+    const implRe = new RegExp(
+      String.raw`^\s*implementation\(\s*(["'])[^"'\s]+:[^"'\s]+:\$\{?${escapeRegex(dm[3]!)}\}?\1\s*\)\s*\/\/\s*auto-bumper[^\n]*$`,
+    );
+    if (!implRe.test(nextLine)) continue; // def above a user line or unmarked impl — not our pair
+    pairs.push({ start: dm.index, end: nextStart, defKw: dm[2]!, name: dm[3]!, version: dm[5]! });
+  }
+
+  if (legacy.length === 0 && pairs.length === 0) return { content, changed: false };
+
+  const blockEnd = findVersionVarsBlockEnd(content);
+  type Edit = { offset: number; len: number; text: string };
+  const edits: Edit[] = [];
+  const blockDefs: { order: number; line: string }[] = [];
+  const used = new Set<string>();
+
+  if (blockEnd === null) {
+    // No top-level version block: legacy lines become adjacent pairs; interleaved pairs stay put.
+    for (const mm of [...legacy].reverse()) {
+      const name = managedDeclVarName(content, used, mm.group, mm.artifact);
+      if (name === null) continue; // both candidates taken — leave the line untouched
+      used.add(name);
+      edits.push({
+        offset: mm.index,
+        len: mm.end - mm.index,
+        text: `${mm.indent}${kw} ${name} = "${mm.version}" // auto-bumper\n${mm.indent}implementation("${mm.group}:${mm.artifact}:\${${name}}") // auto-bumper`,
+      });
+    }
+  } else {
+    for (const mm of [...legacy].reverse()) {
+      const name = managedDeclVarName(content, used, mm.group, mm.artifact);
+      if (name === null) continue;
+      used.add(name);
+      edits.push({ offset: mm.index, len: mm.end - mm.index, text: `${mm.indent}implementation("${mm.group}:${mm.artifact}:\${${name}}") // auto-bumper` });
+      blockDefs.push({ order: mm.index, line: `${kw} ${name} = "${mm.version}" // auto-bumper\n` });
+    }
+    for (const p of pairs) {
+      edits.push({ offset: p.start, len: p.end - p.start, text: "" }); // drop the def from dependencies{}
+      blockDefs.push({ order: p.start, line: `${p.defKw} ${p.name} = "${p.version}" // auto-bumper\n` });
+    }
+  }
+
+  if (edits.length === 0) return { content, changed: false };
+  if (blockEnd !== null && blockDefs.length > 0) {
+    const lead = blockEnd >= content.length && !content.endsWith("\n") ? "\n" : "";
+    edits.push({ offset: blockEnd, len: 0, text: lead + [...blockDefs].sort((a, b) => a.order - b.order).map(d => d.line).join("") });
+  }
+
+  let out = content;
+  for (const e of [...edits].sort((a, b) => b.offset - a.offset || b.len - a.len)) {
+    out = out.slice(0, e.offset) + e.text + out.slice(e.offset + e.len);
+  }
+  return { content: out, changed: true };
+}
+
 /**
  * Merge classified pins with effective bump versions (upgrade stale lower constraints).
  */
@@ -1939,7 +2344,7 @@ export function applyBumps(
   excludes: ExcludeRequest[] = [],
   bomManaged: ReadonlyMap<string, string> | null = null,
   protectedPins?: ReadonlySet<string>,
-  classpathPackages?: readonly { name: string; version: string }[],
+  classpathPackages?: readonly { name: string; version: string; configurations?: readonly string[] }[],
   alignedMemberOk?: (packageName: string, version: string) => boolean | null,
   bootBump?: BootPlatformBump | null,
 ): ApplyResult {
@@ -1994,7 +2399,7 @@ export function applyBumps(
   const initialPins = mergePinsToEffective(content, classified.pinned, effectiveBumps);
   const initialForces = enforced ? collectForcePins(content, effectiveBumps) : [];
   const userForces = parseUserForces(content);
-  const { pins, forces, dmBumps } = reconcilePinSets(result, {
+  const { pins, forces, dmBumps, userForceShadowedPins } = reconcilePinSets(result, {
     userForces, springDm, catalogDirect, direct: classified.direct, effectiveBumps, pins: initialPins, forces: initialForces,
   });
 
@@ -2011,6 +2416,24 @@ export function applyBumps(
     shadowedOut: shadowed,
     dmBumps: dmBumps ?? undefined,
   });
+
+  // maven-publish: constraints/forces never reach the generated POM — declare pinned runtime-classpath
+  // packages explicitly so the published artifact carries the safe version. Pins shadowed by the
+  // project's own force are included too: that force keeps this build's classpath safe, but it
+  // cannot fix the published artifact either.
+  if (usesMavenPublish(content)) {
+    const runtimeNames = new Set(
+      (classpathPackages ?? []).filter(p => p.configurations?.includes("runtimeClasspath")).map(p => p.name),
+    );
+    const decls = upsertPublishedPomDecls(content, [...pins, ...userForceShadowedPins], runtimeNames, kotlin);
+    content = decls.content;
+    result.direct.push(...decls.declared);
+    // Converge legacy inline marked lines (written by older runs) to the per-entry variable form.
+    // No report credit: no version moves here. Runs on every apply, including cleanup-only runs.
+    const normalized = normalizeManagedDeclLines(content, kotlin);
+    content = normalized.content;
+  }
+
   recordDroppedPins(result, dropped, shadowed);
   result.direct.push(...catalogDirect, ...classified.direct);
   result.constrained.push(...pins.map(p => p.packageName));
@@ -2050,17 +2473,24 @@ function reconcileWithUserForces<T extends { packageName: string; targetVersion:
   label: string,
   overrideNote: string,
   entries: T[],
-): T[] {
-  return entries.filter(entry => {
+): { kept: T[]; shadowed: T[] } {
+  const kept: T[] = [];
+  const shadowed: T[] = [];
+  for (const entry of entries) {
     const uv = userForces.get(entry.packageName);
-    if (uv === undefined) return true;
+    if (uv === undefined) {
+      kept.push(entry);
+      continue;
+    }
     if (compareMavenVersion(uv, entry.targetVersion) === 0) {
       result.warnings.push(`skipped ${label} ${entry.packageName}@${entry.targetVersion} — the project already forces it at that version via its own resolutionStrategy`);
-      return false;
+      shadowed.push(entry);
+      continue;
     }
     result.warnings.push(`${label} ${entry.packageName}@${entry.targetVersion} overrides the project's own force ${entry.packageName}@${uv}${overrideNote}`);
-    return true;
-  });
+    kept.push(entry);
+  }
+  return { kept, shadowed };
 }
 
 interface PinSetInputs {
@@ -2082,20 +2512,20 @@ interface PinSetInputs {
 function reconcilePinSets(
   result: ApplyResult,
   input: PinSetInputs,
-): { pins: BumpRequest[]; forces: BumpRequest[]; dmBumps: BumpRequest[] | null } {
+): { pins: BumpRequest[]; forces: BumpRequest[]; dmBumps: BumpRequest[] | null; userForceShadowedPins: BumpRequest[] } {
   const { userForces, springDm, catalogDirect, direct, effectiveBumps, pins, forces } = input;
   const note = " — last resolutionStrategy.force wins";
-  const reconciledPins = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "managed pin", note, pins) : pins;
-  const reconciledForces = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "managed force", note, forces) : forces;
+  const pinRecon = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "managed pin", note, pins) : { kept: pins, shadowed: [] as BumpRequest[] };
+  const forceRecon = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "managed force", note, forces) : { kept: forces, shadowed: [] as BumpRequest[] };
 
   // Directly-declared dependencies are already rewritten in place; a DM pin for them is redundant.
   let dmBumps: BumpRequest[] | null = null;
   if (springDm) {
     const directSet = new Set([...catalogDirect, ...direct]);
     const candidates = effectiveBumps.filter(b => !directSet.has(b.packageName));
-    dmBumps = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "dependencyManagement pin", "", candidates) : candidates;
+    dmBumps = userForces.size > 0 ? reconcileWithUserForces(result, userForces, "dependencyManagement pin", "", candidates).kept : candidates;
   }
-  return { pins: reconciledPins, forces: reconciledForces, dmBumps };
+  return { pins: pinRecon.kept, forces: forceRecon.kept, dmBumps, userForceShadowedPins: pinRecon.shadowed };
 }
 
 /** Warnings announcing the extra pin mechanisms (resolutionStrategy.force / dependencyManagement). */
@@ -2343,9 +2773,12 @@ function expandAlignedFamily(
   result: ApplyResult,
 ): BumpRequest[] {
   const maxTarget = familyMaxTarget(bumps, group, b.targetVersion);
+  // Declaration-only exposure fixes must stay at the locally resolved version — never align them away.
+  const exposureDeclared = new Set(bumps.filter(x => x.pomExposureDecl).map(x => x.packageName));
   const added: BumpRequest[] = [];
   for (const p of classpathPackages) {
     if (p.name === b.packageName || !groupsShareReleaseLine(p.name.split(":")[0] ?? "", group)) continue;
+    if (exposureDeclared.has(p.name)) continue;
     if (compareMavenVersion(p.version, maxTarget) >= 0) continue;
     if (alignedMemberOk?.(p.name, maxTarget) === false) {
       result.warnings.push(
@@ -2392,7 +2825,9 @@ function skipCrossMinorBomBumps(
   const kept: BumpRequest[] = [];
   const alignedGroups = new Set<string>();
   for (const b of bumps) {
-    if (b.isDowngrade || readDeclaredVersion(content, b.packageName) !== null
+    // Exposure declarations carry the BOM-managed version as installedVersion but target the local
+    // classpath version — the crossing is cosmetic; they must never be skipped or expanded.
+    if (b.pomExposureDecl || b.isDowngrade || readDeclaredVersion(content, b.packageName) !== null
       || b.installedVersion === undefined || !crossesMinorBoundary(b.installedVersion, b.targetVersion)) {
       kept.push(b);
       continue;

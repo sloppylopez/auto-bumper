@@ -9,6 +9,8 @@ export interface FetchRetryOptions {
   retryStatuses?: number[];
   /** Optional label for error messages. */
   label?: string;
+  /** Per-attempt wall-clock cap in ms (default: 30_000) — a stuck request (DNS/TCP black hole) aborts instead of hanging forever. */
+  timeoutMs?: number;
 }
 
 const DEFAULT_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
@@ -28,11 +30,16 @@ export async function fetchWithRetry(
     ? new Set(opts.retryStatuses)
     : DEFAULT_RETRY_STATUSES;
   const label = opts.label || String(input);
+  const timeoutMs = opts.timeoutMs ?? 30_000;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const resp = await fetch(input, init);
+      // Per-attempt cap: a request stuck in DNS/TCP must abort, not hang the whole run.
+      const signal = init?.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+      const resp = await fetch(input, { ...init, signal });
       if (resp.ok || !retryStatuses.has(resp.status) || attempt === retries) {
         return resp;
       }

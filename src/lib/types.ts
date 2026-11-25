@@ -13,6 +13,8 @@ export interface PackageRef {
   manifestPath: string;
   /** Parent coordinates ("group:artifact") from the resolved dependency tree, when parsed from a full tree. */
   requiredBy?: string[];
+  /** Gradle configurations this package resolved in (e.g. ["runtimeClasspath", "testRuntimeClasspath"]); gradle scans only. */
+  configurations?: string[];
 }
 
 export interface Finding {
@@ -40,6 +42,12 @@ export interface Finding {
   summary: string;
   /** Reference URLs (CVE pages, advisories, commits) */
   references: string[];
+  /**
+   * Synthetic published-POM exposure finding: the BOM-managed version is vulnerable but the
+   * project's own classpath resolves a safe version. The fix is a declaration at the local
+   * version, not a version move — see `FixCandidate.pomExposureDecl`.
+   */
+  bomPomExposure?: true;
 }
 
 export interface AdvisoryEntry {

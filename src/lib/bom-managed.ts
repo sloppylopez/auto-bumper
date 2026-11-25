@@ -9,7 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { extractRepoUrls, fetchText, MAVEN_CENTRAL, stripTrailingSlashes } from "./repo-metadata.ts";
+import { bomImportConcurrency, extractRepoUrls, fetchText, MAVEN_CENTRAL, stripTrailingSlashes } from "./repo-metadata.ts";
 import { getCacheRoot } from "../path.ts";
 import { findStaleManagedPins } from "./gradle-editor.ts";
 import type { StaleManagedPin } from "./gradle-editor.ts";
@@ -71,8 +71,16 @@ function stripProfiles(xml: string): string {
   return out;
 }
 
-export function parseBomManagedVersions(pomXml: string): Map<string, string> {
-  const out = new Map<string, string>();
+interface BomPomParse {
+  /** Non-import managed entries ("group:artifact" → version), first declaration wins. */
+  managed: Map<string, string>;
+  /** Import-scoped (nested BOM) entries in declaration order, properties resolved. */
+  imports: Array<{ group: string; artifact: string; version: string }>;
+}
+
+function parseBomPom(pomXml: string): BomPomParse {
+  const managed = new Map<string, string>();
+  const imports: Array<{ group: string; artifact: string; version: string }> = [];
   const unconditionalPom = stripProfiles(pomXml);
   const props = parsePomProperties(unconditionalPom);
 
@@ -95,7 +103,6 @@ export function parseBomManagedVersions(pomXml: string): Map<string, string> {
       const body = dep[1]!;
       const scope = tagValue(body, "scope");
       const type = tagValue(body, "type");
-      if (scope === "import" || type === "pom") continue; // nested BOM — not a managed version
       const g = tagValue(body, "groupId");
       const a = tagValue(body, "artifactId");
       const v = tagValue(body, "version");
@@ -104,11 +111,149 @@ export function parseBomManagedVersions(pomXml: string): Map<string, string> {
       const artifact = resolveRef(a);
       const version = resolveRef(v);
       if (!group || !artifact || !version) continue; // unresolvable property — best-effort skip
+      if (scope === "import" || type === "pom") {
+        imports.push({ group, artifact, version });
+        continue;
+      }
       const key = `${group}:${artifact}`;
-      if (!out.has(key)) out.set(key, version); // first declaration wins (Maven semantics)
+      if (!managed.has(key)) managed.set(key, version); // first declaration wins (Maven semantics)
     }
   }
-  return out;
+  return { managed, imports };
+}
+
+export function parseBomManagedVersions(pomXml: string): Map<string, string> {
+  return parseBomPom(pomXml).managed;
+}
+
+/** Import-scoped entries of a BOM POM's dependencyManagement (nested BOMs), properties resolved. */
+export function parseBomImports(pomXml: string): Array<{ group: string; artifact: string; version: string }> {
+  return parseBomPom(pomXml).imports;
+}
+
+/**
+ * Managed versions of a BOM including its imported nested BOMs (e.g. spring-boot-dependencies →
+ * jackson-bom). `fetchPomXml` resolves one imported BOM's raw POM (null when unserved). Outer
+ * declarations win over imported ones, and among imports the first declaration wins (Maven
+ * semantics); `depthCap` bounds the import chain and a seen-set guards against cycles. Pure —
+ * unit-testable with an injected fetcher.
+ *
+ * When `needed` is omitted, a node's direct imports are fetched concurrently (bounded by
+ * `concurrency`) and then applied in declaration order. When `needed` is set, imports are applied
+ * one at a time and the walk stops once every needed coordinate has a version — a later import
+ * cannot override an earlier one, so it is not fetched.
+ */
+export async function resolveBomManagedVersionsDeep(
+  rootPomXml: string,
+  fetchPomXml: (group: string, artifact: string, version: string) => Promise<string | null>,
+  depthCap = 3,
+  concurrency = 8,
+  needed?: ReadonlySet<string>,
+): Promise<Map<string, string>> {
+  const walked = await walkBomImports(
+    parseBomPom(rootPomXml),
+    async (group, artifact, version) => {
+      const xml = await fetchPomXml(group, artifact, version);
+      return xml ? parseBomPom(xml) : null;
+    },
+    depthCap,
+    concurrency,
+    needed,
+  );
+  return walked.map;
+}
+
+interface BomParts {
+  managed: Map<string, string>;
+  imports: Array<{ group: string; artifact: string; version: string }>;
+}
+
+async function walkBomImports(
+  root: BomParts,
+  load: (group: string, artifact: string, version: string) => Promise<BomParts | null>,
+  depthCap: number,
+  concurrency: number,
+  needed?: ReadonlySet<string>,
+  onImport?: (done: number, total: number) => void,
+): Promise<{ map: Map<string, string>; stoppedEarly: boolean }> {
+  const out = new Map<string, string>();
+  // Coordinates already scheduled for fetch. Each distinct coordinate is fetched at most once,
+  // which bounds cycles (a nested BOM re-importing an ancestor) and diamonds alike.
+  const seen = new Set<string>();
+  let stoppedEarly = false;
+  const track = !!needed && needed.size > 0;
+
+  function covered(): boolean {
+    if (!track || !needed) return false;
+    for (const key of needed) if (!out.has(key)) return false;
+    return true;
+  }
+
+  async function walk(node: BomParts | null, depth: number): Promise<void> {
+    if (!node) return;
+    for (const [k, v] of node.managed) if (!out.has(k)) out.set(k, v);
+    if (depth >= depthCap) return;
+    const pending: Array<{ group: string; artifact: string; version: string }> = [];
+    for (const imp of node.imports) {
+      const key = `${imp.group}:${imp.artifact}@${imp.version}`;
+      if (seen.has(key)) continue; // cycle, diamond, or duplicate — already scheduled higher up
+      seen.add(key);
+      pending.push(imp);
+    }
+    if (pending.length === 0) return;
+    // Covered with imports left unfetched: the map is not a full deep walk, so it must not be cached as one.
+    if (covered()) {
+      stoppedEarly = true;
+      return;
+    }
+
+    if (track) {
+      for (let i = 0; i < pending.length; i++) {
+        if (covered()) {
+          stoppedEarly = true;
+          return;
+        }
+        const imp = pending[i]!;
+        const child = await load(imp.group, imp.artifact, imp.version);
+        if (depth === 0) onImport?.(i + 1, pending.length);
+        await walk(child, depth + 1);
+      }
+      return;
+    }
+
+    const loaded: Array<BomParts | null> = new Array(pending.length);
+    let cursor = 0;
+    let reported = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, pending.length) }, async () => {
+        while (true) {
+          const i = cursor++;
+          if (i >= pending.length) return;
+          const imp = pending[i]!;
+          loaded[i] = await load(imp.group, imp.artifact, imp.version);
+          if (depth === 0) onImport?.(++reported, pending.length);
+        }
+      }),
+    );
+    for (let i = 0; i < pending.length; i++) await walk(loaded[i] ?? null, depth + 1);
+  }
+
+  await walk(root, 0);
+  return { map: out, stoppedEarly };
+}
+
+/**
+ * True when a declared coordinate is absent from the flat BOM map, so the caller must fetch
+ * imported BOMs. A null flat map cannot answer. Every declared coordinate already present means
+ * the flat map's versions are the ones Maven would use (the importer's own entry wins).
+ */
+export function declaredCoordsNeedDeepBom(
+  flat: ReadonlyMap<string, string> | null,
+  declared: readonly string[],
+): boolean {
+  if (!flat) return true;
+  for (const coord of declared) if (!flat.has(coord)) return true;
+  return false;
 }
 
 /** <properties> entries of a POM (name → literal value). */
@@ -161,6 +306,38 @@ function writeCachedBomMap(cachePath: string, map: Map<string, string>): void {
   }
 }
 
+interface CachedBomParts {
+  managed: Array<[string, string]>;
+  imports: Array<{ group: string; artifact: string; version: string }>;
+}
+
+function partsCachePath(group: string, artifact: string, version: string): string {
+  return `${bomCachePath(group, artifact, version)}.parts.json`;
+}
+
+function readCachedBomParts(cachePath: string): BomParts | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(cachePath, "utf-8")) as CachedBomParts;
+    if (!raw || !Array.isArray(raw.managed) || !Array.isArray(raw.imports)) return null;
+    return { managed: new Map(raw.managed), imports: raw.imports };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBomParts(group: string, artifact: string, version: string, parts: BomParts): void {
+  const cachePath = partsCachePath(group, artifact, version);
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tmp = `${cachePath}.tmp`;
+    const body: CachedBomParts = { managed: [...parts.managed.entries()], imports: parts.imports };
+    fs.writeFileSync(tmp, JSON.stringify(body));
+    fs.renameSync(tmp, cachePath);
+  } catch {
+    // The parsed parts are still returned to the caller.
+  }
+}
+
 /**
  * Managed versions of a platform BOM as published in its POM. Cached per BOM version under
  * .auto-bumper/db/bom (BOMs are immutable once published). Null when no repository served a
@@ -176,19 +353,173 @@ export async function fetchBomManagedVersions(
   const cached = readCachedBomMap(cachePath);
   if (cached) return cached;
 
-  let bases = extractRepoUrls(manifestPath, "gradle");
-  if (!bases.some(b => stripTrailingSlashes(b) === MAVEN_CENTRAL)) bases.push(MAVEN_CENTRAL);
-  const groupPath = group.replaceAll(".", "/");
+  const bases = repoBases(manifestPath);
   for (const base of bases) {
-    const url = `${stripTrailingSlashes(base)}/${groupPath}/${artifact}/${version}/${artifact}-${version}.pom`;
-    const pom = await fetchText(url);
+    const pom = await fetchText(pomUrl(base, group, artifact, version));
     if (!pom) continue;
-    const map = parseBomManagedVersions(pom);
-    if (map.size === 0) continue; // not a BOM, or no resolvable versions — try the next repository
-    writeCachedBomMap(cachePath, map);
-    return map;
+    const parsed = parseBomPom(pom);
+    if (parsed.managed.size === 0) continue; // not a BOM, or no resolvable versions — try the next repository
+    writeCachedBomMap(cachePath, parsed.managed);
+    writeCachedBomParts(group, artifact, version, parsed);
+    return parsed.managed;
   }
   return null;
+}
+
+/** How long a project repository may trail Maven Central and still win. */
+let repoPreferWindowMs = 1000;
+
+export function setBomRepoPreferWindowForTests(ms: number | null): void {
+  repoPreferWindowMs = ms ?? 1000;
+}
+
+function repoBases(manifestPath: string): string[] {
+  const bases = extractRepoUrls(manifestPath, "gradle");
+  if (!bases.some(b => stripTrailingSlashes(b) === MAVEN_CENTRAL)) bases.push(MAVEN_CENTRAL);
+  return bases;
+}
+
+function pomUrl(base: string, group: string, artifact: string, version: string): string {
+  const groupPath = group.replaceAll(".", "/");
+  return `${stripTrailingSlashes(base)}/${groupPath}/${artifact}/${version}/${artifact}-${version}.pom`;
+}
+
+function isCentral(base: string): boolean {
+  return stripTrailingSlashes(base) === MAVEN_CENTRAL;
+}
+
+function hasBomContent(xml: string | null): boolean {
+  if (!xml) return false;
+  const parsed = parseBomPom(xml);
+  return parsed.managed.size > 0 || parsed.imports.length > 0;
+}
+
+function delay(ms: number): Promise<null> {
+  return new Promise(resolve => setTimeout(() => resolve(null), ms));
+}
+
+/** First POM body among urls. Null when every request fails. */
+function firstPom(urls: string[]): Promise<string | null> {
+  if (urls.length === 0) return Promise.resolve(null);
+  return new Promise(resolve => {
+    let pending = urls.length;
+    let settled = false;
+    const miss = () => {
+      if (settled) return;
+      pending--;
+      if (pending === 0) resolve(null);
+    };
+    for (const url of urls) {
+      void fetchText(url).then(body => {
+        if (settled) return;
+        if (body) {
+          settled = true;
+          resolve(body);
+          return;
+        }
+        miss();
+      }, miss);
+    }
+  });
+}
+
+/**
+ * Project repositories and Maven Central are requested together. The project body wins when it
+ * arrives within `repoPreferWindowMs` of Central (or Central has no POM). A private coordinate
+ * still waits: Central answers 404 quickly, and a null Central result does not start the window.
+ */
+async function racePomXml(bases: string[], group: string, artifact: string, version: string): Promise<string | null> {
+  const preferred = bases.filter(base => !isCentral(base));
+  const central = bases.filter(base => isCentral(base));
+  if (preferred.length === 0 || central.length === 0) {
+    for (const base of bases) {
+      const pom = await fetchText(pomUrl(base, group, artifact, version));
+      if (hasBomContent(pom)) return pom;
+    }
+    return null;
+  }
+  const preferredTask = firstPom(preferred.map(base => pomUrl(base, group, artifact, version)));
+  const centralTask = firstPom(central.map(base => pomUrl(base, group, artifact, version)));
+  const first = await Promise.race([
+    preferredTask.then(body => ({ source: "preferred" as const, body })),
+    centralTask.then(body => ({ source: "central" as const, body })),
+  ]);
+  if (first.source === "preferred") {
+    if (hasBomContent(first.body)) return first.body;
+    const centralBody = await centralTask;
+    return hasBomContent(centralBody) ? centralBody : null;
+  }
+  if (!hasBomContent(first.body)) {
+    const preferredBody = await preferredTask;
+    return hasBomContent(preferredBody) ? preferredBody : null;
+  }
+  const late = await Promise.race([preferredTask, delay(repoPreferWindowMs)]);
+  if (hasBomContent(late)) return late;
+  return first.body;
+}
+
+/** Raw BOM POM text. Project repositories and Maven Central are raced. Null when unserved. */
+export async function fetchBomPomXml(
+  manifestPath: string,
+  group: string,
+  artifact: string,
+  version: string,
+): Promise<string | null> {
+  return racePomXml(repoBases(manifestPath), group, artifact, version);
+}
+
+async function loadBomParts(
+  manifestPath: string,
+  group: string,
+  artifact: string,
+  version: string,
+): Promise<BomParts | null> {
+  const cached = readCachedBomParts(partsCachePath(group, artifact, version));
+  if (cached) return cached;
+  const xml = await fetchBomPomXml(manifestPath, group, artifact, version);
+  if (!xml) return null;
+  const parsed = parseBomPom(xml);
+  if (parsed.managed.size === 0 && parsed.imports.length === 0) return null;
+  writeCachedBomParts(group, artifact, version, parsed);
+  return parsed;
+}
+
+export interface DeepBomFetchOptions {
+  /** Coordinates the caller still needs. Omit for a full import walk. */
+  needed?: ReadonlySet<string>;
+  /** Root-import progress: how many of the root BOM's imports have been fetched. */
+  onImport?: (done: number, total: number) => void;
+}
+
+/**
+ * Managed versions of a platform BOM including imported nested BOMs — the versions that actually
+ * reach a published artifact's dependency set. Same best-effort contract as fetchBomManagedVersions.
+ * A finished walk is cached under `.deep.json`. An early stop is not: a later call may need
+ * coordinates that live in an import this walk did not fetch. Each parsed POM is cached on its own.
+ */
+export async function fetchBomManagedVersionsDeep(
+  manifestPath: string,
+  group: string,
+  artifact: string,
+  version: string,
+  options?: DeepBomFetchOptions,
+): Promise<Map<string, string> | null> {
+  const cachePath = `${bomCachePath(group, artifact, version)}.deep.json`;
+  const cached = readCachedBomMap(cachePath);
+  if (cached) return cached;
+
+  const root = await loadBomParts(manifestPath, group, artifact, version);
+  if (!root || root.managed.size === 0) return null;
+  const walked = await walkBomImports(
+    root,
+    (g, a, v) => loadBomParts(manifestPath, g, a, v),
+    3,
+    bomImportConcurrency(),
+    options?.needed,
+    options?.onImport,
+  );
+  if (!walked.stoppedEarly) writeCachedBomMap(cachePath, walked.map);
+  return walked.map;
 }
 
 /**

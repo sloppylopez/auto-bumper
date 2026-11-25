@@ -185,7 +185,9 @@ export interface OsvDumpResult {
 /** Download and parse all OSV records for an ecosystem. */
 export async function downloadOsvEcosystemDump(osvName: string): Promise<OsvDumpResult> {
   const url = osvDumpUrl(osvName);
-  const resp = await fetchWithRetry(url, undefined, { label: `OSV dump ${osvName}`, retries: 3 });
+  // Dumps are multi-MB zips — a generous per-attempt cap so slow links don't burn all three
+  // retries, but a stuck request still aborts instead of hanging the scan forever.
+  const resp = await fetchWithRetry(url, undefined, { label: `OSV dump ${osvName}`, retries: 3, timeoutMs: 120_000 });
   if (!resp.ok) throw new Error(`OSV dump HTTP ${resp.status} (${url})`);
   const etag = resp.headers.get("etag") ?? resp.headers.get("last-modified");
 
