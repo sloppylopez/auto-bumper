@@ -1,5 +1,8 @@
 import type { Finding, AdvisoryEntry } from "../src/lib/types.ts";
-import { alignFamilyBumps, buildFixPlan, familyOf, packageAdvisoryEntries, pickSafeEscapeVersion, planFamilyMigrations, withDowngradeVersion, withNextFixVersion } from "../src/lib/fixer.ts";
+import { alignFamilyBumps, buildFixPlan, familyOf, packageAdvisoryEntries, pickSafeEscapeVersion, planFamilyMigrations, withDowngradeVersion, withNextFixVersion, type PreReleaseStage } from "../src/lib/fixer.ts";
+import { preReleaseConsentFlag } from "../src/lib/repo-metadata.ts";
+
+const allow = (...stages: PreReleaseStage[]) => ({ allowPreRelease: new Set(stages) });
 
 const makeFinding = (overrides: Partial<Finding>): Finding => ({
   id: "GHSA-test",
@@ -108,6 +111,102 @@ describe("buildFixPlan", () => {
     expect(plan.fixable.length).toBe(1);
     expect(plan.fixable[0].targetVersion).toBe("9.3.0.Final");
     expect(plan.fixable[0].preReleaseOnlyFix).toBeUndefined();
+  });
+
+  it("keeps the GA fix when a pre-release stage is also allowed", () => {
+    const findings = [makeFinding({
+      ecosystem: "maven",
+      packageName: "jakarta.validation:jakarta.validation-api",
+      installedVersion: "3.1.1",
+      fixedVersions: ["4.0.0-M1", "4.0.0"],
+    })];
+    const plan = buildFixPlan(findings, [], undefined, allow("milestone"));
+    expect(plan.fixable[0].targetVersion).toBe("4.0.0");
+    expect(plan.fixable[0].preReleaseOnlyFix).toBeUndefined();
+  });
+
+  it("targets a milestone only when --allow-milestone is set", () => {
+    const findings = [makeFinding({
+      ecosystem: "maven",
+      packageName: "jakarta.validation:jakarta.validation-api",
+      installedVersion: "3.1.1",
+      fixedVersions: ["4.0.0-M1"],
+    })];
+    const blocked = buildFixPlan(findings);
+    expect(blocked.fixable).toEqual([]);
+    expect(blocked.unfixable[0].preReleaseOnlyFix).toBe("4.0.0-M1");
+    expect(preReleaseConsentFlag("4.0.0-M1")).toBe("--allow-milestone");
+
+    const plan = buildFixPlan(findings, [], undefined, allow("milestone"));
+    expect(plan.unfixable).toEqual([]);
+    expect(plan.fixable[0].targetVersion).toBe("4.0.0-M1");
+    expect(plan.fixable[0].isMajor).toBe(true);
+  });
+
+  it("does not let one stage flag unlock another", () => {
+    const milestone = [makeFinding({
+      ecosystem: "maven",
+      packageName: "jakarta.validation:jakarta.validation-api",
+      installedVersion: "3.1.1",
+      fixedVersions: ["4.0.0-M1"],
+    })];
+    expect(buildFixPlan(milestone, [], undefined, allow("rc")).fixable).toEqual([]);
+    expect(buildFixPlan(milestone, [], undefined, allow("alpha", "beta")).fixable).toEqual([]);
+
+    const beta = [makeFinding({
+      ecosystem: "maven",
+      packageName: "org.hibernate.validator:hibernate-validator",
+      installedVersion: "9.1.5.Final",
+      fixedVersions: ["9.2.0.Beta1"],
+    })];
+    const plan = buildFixPlan(beta, [], undefined, allow("beta"));
+    expect(plan.fixable[0].targetVersion).toBe("9.2.0.Beta1");
+    expect(preReleaseConsentFlag("9.2.0.Beta1")).toBe("--allow-beta");
+    expect(preReleaseConsentFlag("1.2.0-alpha2")).toBe("--allow-alpha");
+    expect(preReleaseConsentFlag("4.0.0-RC1")).toBe("--allow-rc");
+    expect(preReleaseConsentFlag("4.0.0-CR1")).toBe("--allow-rc");
+    expect(preReleaseConsentFlag("4.0.0.M1")).toBe("--allow-milestone");
+    expect(preReleaseConsentFlag("4.0.0-SNAPSHOT")).toBeNull();
+  });
+
+  it("accepts an RC or CR when --allow-rc is set and still rejects SNAPSHOT", () => {
+    const rc = [makeFinding({
+      ecosystem: "maven",
+      packageName: "org.example:example-lib",
+      installedVersion: "1.0.0",
+      fixedVersions: ["1.1.0-RC1"],
+    })];
+    expect(buildFixPlan(rc, [], undefined, allow("rc")).fixable[0].targetVersion).toBe("1.1.0-RC1");
+
+    const cr = [makeFinding({
+      ecosystem: "maven",
+      packageName: "org.example:example-lib",
+      installedVersion: "1.0.0",
+      fixedVersions: ["1.1.0-CR1"],
+    })];
+    expect(buildFixPlan(cr, [], undefined, allow("rc")).fixable[0].targetVersion).toBe("1.1.0-CR1");
+
+    const snapshot = [makeFinding({
+      ecosystem: "maven",
+      packageName: "org.example:example-lib",
+      installedVersion: "1.0.0",
+      fixedVersions: ["1.1.0-SNAPSHOT"],
+    })];
+    const plan = buildFixPlan(snapshot, [], undefined, allow("alpha", "beta", "milestone", "rc"));
+    expect(plan.fixable).toEqual([]);
+    expect(plan.unfixable[0].preReleaseOnlyFix).toBe("1.1.0-SNAPSHOT");
+  });
+
+  it("prefers a same-major allowed pre-release over a cross-major one", () => {
+    const findings = [makeFinding({
+      ecosystem: "maven",
+      packageName: "jakarta.validation:jakarta.validation-api",
+      installedVersion: "3.1.1",
+      fixedVersions: ["3.1.2-M1", "4.0.0-RC1"],
+    })];
+    const plan = buildFixPlan(findings, [], undefined, allow("milestone", "rc"));
+    expect(plan.fixable[0].targetVersion).toBe("3.1.2-M1");
+    expect(plan.fixable[0].isMajor).toBe(false);
   });
 
   it("maven cross-major same-coords fix goes into fixable with isMajor for the major gate", () => {

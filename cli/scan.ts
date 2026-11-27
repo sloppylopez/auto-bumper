@@ -3,7 +3,7 @@
  * Auto-Bumper — Polyglot offline vulnerability scanner.
  *
  * Usage:
- *   scan [path] [--format markdown|json] [--ecosystem npm|crates.io|pypi|maven] [--exclude=name] [--offline]
+ *   scan [path] [--format markdown|json] [--ecosystem npm|crates.io|pypi|maven] [--exclude=name] [--offline] [--snyk] [--snyk-org=<id>]
  *   bun cli/scan.ts [path] [options]   (local dev)
  *
  * Exit codes: 0 clean, 1 vulns found, 2 error / nothing scannable
@@ -25,6 +25,12 @@ const hasJsonFlag = args.includes("--json");
 const ecosystemFlag = args.find(a => a.startsWith("--ecosystem"));
 const ecosystemFilter = ecosystemFlag ? ecosystemFlag.split("=")[1]?.toLowerCase() : null;
 const offlineFlag = args.includes("--offline");
+const snykFlag = args.includes("--snyk");
+const snykOrg = args.find(a => a.startsWith("--snyk-org="))?.slice("--snyk-org=".length) || undefined;
+if (snykFlag && offlineFlag) {
+  console.error("Error: --snyk requires network access; drop --offline.");
+  process.exit(2);
+}
 const excludePackages = args.filter(a => a.startsWith("--exclude=")).map(a => a.split("=")[1]!).filter(Boolean);
 
 if (hasJsonFlag) console.error("Warning: --json flag deprecated, use --format json");
@@ -35,6 +41,8 @@ try {
     ora: defaultSpinnerFactory,
     offline: offlineFlag,
     excludePackages,
+    snyk: snykFlag,
+    snykOrg,
   });
 
   for (const w of warnings) console.log(w);

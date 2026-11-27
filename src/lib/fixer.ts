@@ -8,7 +8,21 @@
  */
 import type { Finding, AdvisoryEntry } from "./types.ts";
 import { comparePackageVersion, entryAffectsPackage } from "./matcher.ts";
-import { isPreReleaseOrSnapshot } from "./repo-metadata.ts";
+import { isPreReleaseOrSnapshot, preReleaseAllowed, type PreReleaseStage } from "./repo-metadata.ts";
+
+export type { PreReleaseStage } from "./repo-metadata.ts";
+
+/** Opt-in pre-release stages for advisory bump targets. GA stays eligible either way. */
+export interface FixPlanOptions {
+  /**
+   * Stages that may be bump targets. Empty by default. A GA fix wins when one
+   * exists. SNAPSHOT, ea, dev, and Java `-b` builds are never targets.
+   * Downgrades, `--latest`, platform BOM selection, and family-line picks ignore this set.
+   */
+  allowPreRelease?: ReadonlySet<PreReleaseStage>;
+}
+
+const NO_PRE_RELEASE: ReadonlySet<PreReleaseStage> = new Set();
 import { detectMavenRenames } from "./maven-renames.ts";
 import { detectAllPackageRenames } from "./package-renames.ts";
 
@@ -101,25 +115,31 @@ function cmp(a: string, b: string, ecosystem: string): number {
   return comparePackageVersion(a, b, ecosystem);
 }
 
-/** GA fixed versions strictly above the installed version, sorted ascending. */
-function gaCandidatesAboveInstalled(finding: Finding): string[] {
+/** Fixed versions strictly above the installed version, sorted ascending. Pre-releases stay out unless their stage was opted in. */
+function fixCandidatesAboveInstalled(finding: Finding, allow: ReadonlySet<PreReleaseStage>): string[] {
   const installed = finding.installedVersion;
   const eco = finding.ecosystem;
   return (finding.fixedVersions || [])
-    .filter(v => !isPreReleaseOrSnapshot(v))
+    .filter(v => !isPreReleaseOrSnapshot(v) || preReleaseAllowed(v, allow))
     .filter(v => cmp(v, installed, eco) > 0)
     .sort((a, b) => cmp(a, b, eco));
 }
 
+/** GA entries when any exist, otherwise the original list. A release always beats an opted-in pre-release. */
+function preferGa(versions: string[]): string[] {
+  const ga = versions.filter(v => !isPreReleaseOrSnapshot(v));
+  return ga.length > 0 ? ga : versions;
+}
+
 /**
- * Minimal GA fixed version for a single finding that is strictly greater than the
- * installed version. Pre-release fixes (SNAPSHOT, milestone, RC, alpha/beta, Java
- * build) are never targets — a package whose only fix is pre-release goes to the
- * unfixable path with its pre-release fix named. Prefers same-major; cross-major
- * targets are returned too — the CLI major gate (--allow-major / prompt) enforces consent.
+ * Minimal fixed version for a single finding that is strictly greater than the
+ * installed version. Pre-releases are targets only when their stage is in `allow`.
+ * SNAPSHOT, ea, dev, and Java build qualifiers never are. A GA fix wins over an
+ * allowed pre-release. Prefers same-major; cross-major targets are returned too —
+ * the CLI major gate (--allow-major / prompt) enforces consent.
  */
-function minimalFixForFinding(finding: Finding): string | null {
-  const candidates = gaCandidatesAboveInstalled(finding);
+function minimalFixForFinding(finding: Finding, allow: ReadonlySet<PreReleaseStage>): string | null {
+  const candidates = preferGa(fixCandidatesAboveInstalled(finding, allow));
   if (candidates.length === 0) return null;
 
   const installedMajor = majorOf(finding.installedVersion);
@@ -129,19 +149,21 @@ function minimalFixForFinding(finding: Finding): string | null {
   return candidates[0];
 }
 
-/** Best fix on the installed major line: max GA candidate of that major strictly above installed. */
-function sameMajorFixForFinding(finding: Finding): string | undefined {
+/** Best fix on the installed major line: max candidate of that major strictly above installed. GA wins over an allowed pre-release. */
+function sameMajorFixForFinding(finding: Finding, allow: ReadonlySet<PreReleaseStage>): string | undefined {
   const installedMajor = majorOf(finding.installedVersion);
-  const sameMajor = gaCandidatesAboveInstalled(finding).filter(v => majorOf(v) === installedMajor);
+  const sameMajor = preferGa(
+    fixCandidatesAboveInstalled(finding, allow).filter(v => majorOf(v) === installedMajor),
+  );
   return sameMajor.length > 0 ? sameMajor.at(-1) : undefined;
 }
 
 /** Max same-major fix across findings — the fallback target when a cross-major bump is clamped. */
-function sameMajorTarget(findings: Finding[]): string | undefined {
+function sameMajorTarget(findings: Finding[], allow: ReadonlySet<PreReleaseStage>): string | undefined {
   let best: string | undefined;
   const eco = findings[0].ecosystem;
   for (const f of findings) {
-    const fix = sameMajorFixForFinding(f);
+    const fix = sameMajorFixForFinding(f, allow);
     if (!fix) continue;
     if (best === undefined || cmp(fix, best, eco) > 0) best = fix;
   }
@@ -454,7 +476,9 @@ export function buildFixPlan(
   findings: Finding[],
   advisories: AdvisoryEntry[] = [],
   classpath?: ReadonlyArray<Pick<Finding, ClasspathFields>>,
+  options?: FixPlanOptions,
 ): FixPlan {
+  const allow = options?.allowPreRelease ?? NO_PRE_RELEASE;
   const byPackage = new Map<string, Finding[]>();
   for (const f of findings) {
     const key = findingPackageKey(f);
@@ -467,7 +491,7 @@ export function buildFixPlan(
   const unfixable: FixCandidate[] = [];
 
   for (const [, pkgFindings] of byPackage) {
-    const candidate = buildCandidate(pkgFindings);
+    const candidate = buildCandidate(pkgFindings, allow);
     classifyCandidate(fixable, unfixable, candidate);
   }
 
@@ -517,13 +541,13 @@ export function buildFixPlan(
 }
 
 /** Build a single FixCandidate from grouped findings for one ecosystem+package */
-function buildCandidate(pkgFindings: Finding[]): FixCandidate {
+function buildCandidate(pkgFindings: Finding[], allow: ReadonlySet<PreReleaseStage>): FixCandidate {
   const packageName = pkgFindings[0].packageName;
   const ecosystem = pkgFindings[0].ecosystem;
   const installedVersion = pkgFindings[0].installedVersion;
   const findingIds = [...new Set(pkgFindings.map(f => f.id))];
   const severity = reduceMaxSeverity(pkgFindings);
-  const target = computeTargetVersion(pkgFindings);
+  const target = computeTargetVersion(pkgFindings, allow);
   const crossMajor = target !== null && majorOf(target) !== majorOf(installedVersion);
 
   return {
@@ -537,7 +561,7 @@ function buildCandidate(pkgFindings: Finding[]): FixCandidate {
     lastAffected: highestLastAffected(pkgFindings),
     introduced: lowestIntroduced(pkgFindings),
     preReleaseOnlyFix: target === null ? preReleaseOnlyFix(pkgFindings) : undefined,
-    sameMajorTarget: crossMajor ? sameMajorTarget(pkgFindings) : undefined,
+    sameMajorTarget: crossMajor ? sameMajorTarget(pkgFindings, allow) : undefined,
     // All-exposure groups are declaration-only; a single real finding restores normal fix semantics.
     pomExposureDecl: pkgFindings.every(f => f.bomPomExposure === true) ? true : undefined,
   };
@@ -656,11 +680,11 @@ function reduceMaxSeverity(findings: Finding[]): Finding["severity"] {
 }
 
 /** Find the max fix version across all findings (cross-major included; gated by --allow-major) */
-function computeTargetVersion(findings: Finding[]): string | null {
+function computeTargetVersion(findings: Finding[], allow: ReadonlySet<PreReleaseStage>): string | null {
   let target: string | null = null;
   const eco = findings[0].ecosystem;
   for (const f of findings) {
-    const fix = minimalFixForFinding(f);
+    const fix = minimalFixForFinding(f, allow);
     if (!fix) continue;
     if (target === null || cmp(fix, target, eco) > 0) {
       target = fix;

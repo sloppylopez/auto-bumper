@@ -3,7 +3,7 @@
  * Auto-Bumper Fix — Polyglot auto-remediation for Java, npm, Rust, Python.
  *
  * Usage:
- *   fix [path] [--dry-run] [--apply] [-y|--yes] [--allow-major] [--allow-renames] [--allow-downgrades] [--allow-source-migrations] [--apply-excludes] [--force-exclude=group:artifact] [--latest] [--offline] [options]
+ *   fix [path] [--dry-run] [--apply] [-y|--yes] [--allow-major] [--allow-renames] [--allow-downgrades] [--allow-source-migrations] [--apply-excludes] [--force-exclude=group:artifact] [--allow-alpha] [--allow-beta] [--allow-milestone] [--allow-rc] [--latest] [--offline] [--snyk] [--snyk-org=<id>] [options]
  *   bun cli/fix.ts [path] [options]   (local dev)
  */
 import fs from "node:fs";
@@ -18,7 +18,7 @@ import type { FixCandidate, FixPlan } from "../src/lib/fixer.ts";
 import { bumpApplyMethod, normalizeBumpApplyResult, type BumpApplyResult } from "../src/lib/apply-method.ts";
 import { companionExclusions } from "../src/lib/fix-bundles.ts";
 import { selectUnresolvableRollbacks } from "../src/lib/unresolvable.ts";
-import { buildVariantCandidates, degradedRepoHosts, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, trippedRepoHosts, versionPublishedInRepos } from "../src/lib/repo-metadata.ts";
+import { buildVariantCandidates, degradedRepoHosts, findLatestAvailableVersion, findNextAvailableVersion, isPreReleaseOrSnapshot, listAvailableVersions, PRE_RELEASE_FLAG, preReleaseConsentFlag, trippedRepoHosts, versionPublishedInRepos, type PreReleaseStage } from "../src/lib/repo-metadata.ts";
 import { computeProtectedPins, fetchBomManagedVersions, fetchBomManagedVersionsDeep } from "../src/lib/bom-managed.ts";
 import { applyBomPomFloors, findBomPomExposures } from "../src/lib/bom-pom-exposure.ts";
 import { lowestCoveringVersion } from "../src/lib/platform-cover.ts";
@@ -124,19 +124,29 @@ if (args.includes("--yolo")) {
   process.exit(2);
 }
 const dryRun = args.includes("--dry-run");
-// -y / --yes says yes to every consent prompt. --dry-run still only prints the plan.
-// Does not imply --force-exclude (those break class loading) or --latest.
-const applyFlag = args.includes("--apply") || (yesFlag && !dryRun);
+  // -y / --yes says yes to every consent prompt. --dry-run still only prints the plan.
+  // Does not imply --force-exclude (those break class loading), --latest, or the
+  // pre-release stage flags (--allow-alpha, --allow-beta, --allow-milestone, --allow-rc).
+  const applyFlag = args.includes("--apply") || (yesFlag && !dryRun);
 const allowMajor = args.includes("--allow-major") || yesFlag;
 const allowDowngrades = args.includes("--allow-downgrades") || yesFlag;
 const allowRenames = args.includes("--allow-renames") || yesFlag;
 const applyExcludes = args.includes("--apply-excludes") || yesFlag;
 const deprecatedJavaImports = args.includes("--allow-java-imports");
 const allowSourceMigrations = args.includes("--allow-source-migrations") || deprecatedJavaImports || yesFlag;
+const allowPreRelease = new Set<PreReleaseStage>(
+  (Object.keys(PRE_RELEASE_FLAG) as PreReleaseStage[]).filter(stage => args.includes(PRE_RELEASE_FLAG[stage])),
+);
 if (deprecatedJavaImports) {
   console.error("Warning: --allow-java-imports is deprecated; use --allow-source-migrations");
 }
 const offlineFlag = args.includes("--offline");
+const snykFlag = args.includes("--snyk");
+const snykOrg = args.find(a => a.startsWith("--snyk-org="))?.slice("--snyk-org=".length) || undefined;
+if (snykFlag && offlineFlag) {
+  console.error("Error: --snyk requires network access; drop --offline.");
+  process.exit(2);
+}
 
 const latestFlag = args.includes("--latest");
 if (latestFlag && offlineFlag) {
@@ -393,6 +403,15 @@ function pushSkippedUnresolvable(lines: string[], skippedUnresolvable: AppliedBu
   lines.push(...formatUnresolvableSection(skippedUnresolvable));
 }
 
+/** How to accept a pre-release-only fix. SNAPSHOT, ea, dev, and Java -b builds name no flag. */
+function preReleaseFixAdvice(packageName: string, version: string, installed: string): string {
+  const exclude = `--exclude=${packageName}`;
+  const flag = preReleaseConsentFlag(version);
+  if (!flag) return `manual decision required (accept the pre-release, or ${exclude})`;
+  const major = majorOf(version) !== majorOf(installed) ? " (crosses a major boundary — also pass --allow-major)" : "";
+  return `pass ${flag} to apply it${major}, or ${exclude}`;
+}
+
 function pushUnfixable(lines: string[], unfixable: FixCandidate[], unfixableRemaining: FixCandidate[], excludeFailed?: Set<string>, excludeRefused?: Set<string>): void {
   const all = collectUnfixable(unfixable, unfixableRemaining);
   if (all.length === 0) return;
@@ -404,9 +423,9 @@ function pushUnfixable(lines: string[], unfixable: FixCandidate[], unfixableRema
       lines.push(`- ${u.packageName}@${u.installedVersion} — ${u.familyClamped} (consider --exclude=${u.packageName}, or re-run with --apply-excludes)`);
     } else if (u.downgradeTarget) {
       const crossesMajor = majorOf(u.downgradeTarget!) !== majorOf(u.installedVersion);
-      lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV; GA downgrade target ${u.downgradeTarget} available (below introduced ${u.introduced ?? "?"}) — pass --allow-downgrades to apply it${crossesMajor ? ` (crosses major boundary — also pass --allow-major)` : ""}${u.preReleaseOnlyFix ? ` (forward fix exists only as pre-release ${u.preReleaseOnlyFix})` : ""}`);
+      lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV; GA downgrade target ${u.downgradeTarget} available (below introduced ${u.introduced ?? "?"}) — pass --allow-downgrades to apply it${crossesMajor ? ` (crosses major boundary — also pass --allow-major)` : ""}${u.preReleaseOnlyFix ? ` (forward fix exists only as pre-release ${u.preReleaseOnlyFix} — ${preReleaseFixAdvice(u.packageName, u.preReleaseOnlyFix, u.installedVersion)})` : ""}`);
     } else if (u.preReleaseOnlyFix) {
-      lines.push(`- ${u.packageName}@${u.installedVersion} — no GA fix available; only pre-release ${u.preReleaseOnlyFix} fixes this — manual decision required (accept the pre-release, or --exclude=${u.packageName})`);
+      lines.push(`- ${u.packageName}@${u.installedVersion} — no GA fix available; only pre-release ${u.preReleaseOnlyFix} fixes this — ${preReleaseFixAdvice(u.packageName, u.preReleaseOnlyFix, u.installedVersion)}`);
     } else if (excludeRefused?.has(u.packageName)) {
       lines.push(`- ${u.packageName}@${u.installedVersion} — no fixed version in OSV; auto-exclusion was refused (still required on the resolved classpath or imported by source) — use --exclude=${u.packageName} to stop reporting it, or pass --force-exclude=${u.packageName} if you accept removing it from the classpath`);
     } else {
@@ -863,7 +882,10 @@ async function loadBomManagedMaps(projects: ProjectInfo[]): Promise<Map<string, 
       // Unreadable build file — no BOM map.
     }
     if (!platform) continue;
-    const bomMap = await fetchBomManagedVersions(project.manifestPath, platform.group, platform.artifact, platform.version);
+    // The flat POM skips import-scoped BOMs. Spring Framework and Spring Security live there,
+    // so a shallow map treats them as unmanaged and pins versions the platform already sets.
+    const bomMap = await fetchBomManagedVersionsDeep(project.manifestPath, platform.group, platform.artifact, platform.version)
+      ?? await fetchBomManagedVersions(project.manifestPath, platform.group, platform.artifact, platform.version);
     if (bomMap) maps.set(project.manifestPath, bomMap);
   }
   return maps;
@@ -1490,6 +1512,8 @@ async function runScanPass(ctx: FixLoopContext): Promise<ScanPassResult> {
       gradleConfigurations: GRADLE_ALL_CONFIGURATIONS,
       offline: offlineFlag,
       excludePackages: [...excludeArgs, ...ctx.approvedExcludeCoords],
+      snyk: snykFlag,
+      snykOrg,
     });
     result.findings.push(...scan.findings);
     result.warnings.push(...scan.warnings);
@@ -1952,7 +1976,7 @@ async function applyFamilyMigrations(
 async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCandidates: FixCandidate[]): Promise<PassPlan> {
   const advisories = dedupeAdvisories(scan.advisories);
   const classpath = scan.packages.map(p => ({ packageName: p.name, installedVersion: p.version, ecosystem: p.ecosystem }));
-  const plan = buildFixPlan(scan.findings, advisories, classpath);
+  const plan = buildFixPlan(scan.findings, advisories, classpath, { allowPreRelease });
   const versionLists = new Map<string, Promise<string[] | null>>();
   const versionsFor = (packageName: string): Promise<string[] | null> => {
     let pending = versionLists.get(packageName);
@@ -2545,6 +2569,8 @@ async function runFinalScan(ctx: FixLoopContext): Promise<{ findings: Finding[];
       gradleConfigurations: GRADLE_ALL_CONFIGURATIONS,
       offline: offlineFlag,
       excludePackages: [...excludeArgs, ...ctx.approvedExcludeCoords],
+      snyk: snykFlag,
+      snykOrg,
     });
     findings.push(...result.findings);
     packages.push(...result.packages);

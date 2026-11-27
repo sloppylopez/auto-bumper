@@ -15,7 +15,7 @@ export { matchVulnerabilities, compareMavenVersion } from "./lib/matcher.ts";
 export { loadRepoAdvisories } from "./lib/github-repo-advisories.ts";
 
 export { buildFixPlan } from "./lib/fixer.ts";
-export type { FixPlan, FixCandidate } from "./lib/fixer.ts";
+export type { FixPlan, FixCandidate, FixPlanOptions, PreReleaseStage } from "./lib/fixer.ts";
 
 export { applyBumps, backupBuildGradle, restoreBuildGradle, discardBackup } from "./lib/gradle-editor.ts";
 export type { BumpRequest, ExcludeRequest, ApplyResult } from "./lib/gradle-editor.ts";

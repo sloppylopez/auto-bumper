@@ -605,5 +605,349 @@
         "url": "https://snyk.io/vuln/SNYK-JAVA-JAKARTAVALIDATION-20936881"
       }
     ]
+  },
+  {
+    "id": "CVE-2026-134841",
+    "aliases": [
+      "CVE-2026-134841",
+      "SNYK-JAVA-ORGPOSTGRESQL-22911540"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to SQL Injection in the Parser class and in the sqlright and sqltimestampdiff methods of EscapedFunctions2 , which end a {d} , {t} , {ts} , {oj} or {escape} JDBC escape at a } inside a quoted literal or comment, do not recognize dollar-quote tags containing non-ASCII symbols or spaces, read the remainder of an E'' string after a doubled quote as a standard string, and emit a minus sign directly before an argument. An attacker who controls a value that the application quotes can execute SQL as the application's database role by placing a } , a dollar-quote tag, a \\' or a negative argument in that value. The value must sit inside a JDBC escape, a dollar quote with such a tag, an E'' string with a doubled quote, or after a negative right or tim",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "9.0"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22911540"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134845",
+    "aliases": [
+      "CVE-2026-134845",
+      "SNYK-JAVA-ORGPOSTGRESQL-22922528"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to Failing Open in the SslMode.of method, Driver and the BaseDataSource.setUrl method, which map ssl values other than true or empty (such as 1 , on , yes or verify-full ) to sslmode=prefer or no TLS, ignore a service given in the connection Properties , and keep a previously set sslmode , channelBinding or gssEncMode when setUrl is called again. An attacker on the network path can read and modify the traffic of an affected connection, including the password for some authentication methods, by refusing TLS or presenting any certificate. This affects only applications that leave sslmode unset and use such an ssl value, pass service in Properties rather than the URL, or call setUrl after another setUrl or property setter on a DataSource. Worka",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "9.0"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22922528"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134848",
+    "aliases": [
+      "CVE-2026-134848",
+      "SNYK-JAVA-ORGPOSTGRESQL-22928030"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to Improper Neutralization of Null Byte or NUL Character in the ConnectionFactoryImpl class, which writes startup parameter values into the NUL-terminated StartupMessage without rejecting embedded NUL characters, including %00 decoded from a JDBC URL. An attacker who controls a startup parameter such as the database name, currentSchema or options can override user , database , replication or other startup parameters by appending a NUL followed by additional name and value pairs, since the server keeps the last assignment of each name. A connection as a different role succeeds only with trust authentication, or with scram-sha-256 when the injected role has the same password as the configured one, because the md5 response is computed over the ",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "9.0"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22928030"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134847",
+    "aliases": [
+      "CVE-2026-134847",
+      "SNYK-JAVA-ORGPOSTGRESQL-22941089"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to Improper Validation of Specified Quantity in Input in the ByteConverter.numeric(BigDecimal) method, which writes the weight and scale of a BigDecimal into the binary numeric format with only their low 16 bits and does not check either against the format's limits. An attacker who supplies a decimal number that the application passes to setBigDecimal() or setObject() can cause a different number to be stored without an error (for example 999999.99e-262144 as 999999.99 , or 1e131072 as 0 ), or occupy a thread for minutes with a large scale such as 1e-200000000 . This affects only connections where binary transfer is enabled for numeric , which is the default. Workaround This vulnerability can be avoided by setting binaryTransfer=false or exc",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "4.0"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22941089"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134842",
+    "aliases": [
+      "CVE-2026-134842",
+      "SNYK-JAVA-ORGPOSTGRESQL-22946104"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to SQL Injection in the SimpleParameterList.quoteAndCast method, the statement cache keyed by BaseQueryKey and the Utils.escapeLiteral method, which quote simple-mode string parameters for the driver's last known standard_conforming_strings value, reuse a query parse made under the other value, and leave the yen sign unescaped although the EUC_JP and Shift_JIS charsets encode it as a backslash. An attacker who controls a string parameter can execute SQL as the application's database role by supplying a value beginning with \\' (or ¥' ) that ends the literal when the server reads it with standard_conforming_strings off. This requires preferQueryMode=simple and standard_conforming_strings off on the server or turned off during the session, by a",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "9.0"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22946104"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134843",
+    "aliases": [
+      "CVE-2026-134843",
+      "SNYK-JAVA-ORGPOSTGRESQL-22953403"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to SQL Injection in the QueryExecutorImpl class, whose execute and fetch methods close the connection only for an IOException , so an unchecked exception thrown while a Bind message is being written leaves the partial message in the send buffer and the connection open. An attacker who controls the content of a later uploaded parameter value can execute SQL as the application's database role, because the server reads the bytes that follow the partial message as the rest of the interrupted value and then reads the attacker's bytes as a new Query message. The connection must first fail in this way, which requires either an application InputStream parameter that throws an unchecked exception, or a setBinaryStream() value without a length and ove",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "7.5"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22953403"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134846",
+    "aliases": [
+      "CVE-2026-134846",
+      "SNYK-JAVA-ORGPOSTGRESQL-22957226"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to Replay Attack in the GSSInputStream and GSSOutputStream classes, which do not check the duplicate, old, out-of-sequence and gap flags that GSSContext.unwrap() reports for incoming tokens, and share one MessageProp between reading and writing so that an incoming token without privacy clears the privacy flag used for outgoing tokens. An attacker on the network path can make the driver accept an earlier server reply from the same connection as the answer to the current query by dropping a reply and delivering an earlier one, and a server that sends one integrity-only packet causes all later SQL and parameter values to be sent unencrypted. This requires a GSS-encrypted connection, which needs gssEncMode=prefer or require (the default is allow",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "7.5"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22957226"
+      }
+    ]
+  },
+  {
+    "id": "CVE-2026-134844",
+    "aliases": [
+      "CVE-2026-134844",
+      "SNYK-JAVA-ORGPOSTGRESQL-22957227"
+    ],
+    "ecosystems": [
+      "Maven"
+    ],
+    "summary": "Affected versions of this package are vulnerable to Uncontrolled Search Path Element in the TypeInfoCache , PgDatabaseMetaData and PgResultSetMetaData classes, whose catalog queries use unqualified operators and functions, and whose type lookups rank an unqualified type name by current_schemas(false) , which leaves out pg_catalog . A user with CREATE on a schema of the application's search_path can execute SQL with the application role's privileges by defining an operator with an exact type match that pg_catalog lacks (such as oid = int4 or name = varchar ), which runs when the application calls metadata methods such as getTableName() or getTables() . A user with only the default TEMP privilege can do the same by creating a domain with a built-in type name such as interval in their tempora",
+    "severity": [
+      {
+        "type": "CVSS_V3_1",
+        "score": "7.5"
+      }
+    ],
+    "affected": [
+      {
+        "package": {
+          "name": "org.postgresql:postgresql",
+          "ecosystem": "Maven"
+        },
+        "ranges": [
+          {
+            "type": "ECOSYSTEM",
+            "events": [
+              {
+                "introduced": "0"
+              },
+              {
+                "fixed": "42.7.15"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "url": "https://security.snyk.io/vuln/SNYK-JAVA-ORGPOSTGRESQL-22957227"
+      }
+    ]
   }
 ]

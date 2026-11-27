@@ -1643,15 +1643,20 @@ export function detectGradlePlatform(buildFile: string): GradlePlatform | null {
   } catch {
     return null;
   }
-  const m = /(?:enforcedPlatform|platform)\s*\(\s*["']([^"':]+):([^"':]+):([^"':]+)["']/.exec(content);
+  // The coordinate is one quoted string ("g:a:v", "g:a:${var}") or a Groovy/Kotlin concatenation
+  // whose version is a bare variable: "g:a:" + versionVar.
+  const m = /(?:enforcedPlatform|platform)\s*\(\s*["']([^"':]+):([^"':]+)(?::([^"':]+))?:?\s*["']\s*(?:\+\s*([A-Za-z_]\w*))?/.exec(content);
   if (!m) return null;
   const props = readVersionProperties(buildFile);
   const group = resolveCoordPart(m[1]!, props);
   const artifact = resolveCoordPart(m[2]!, props);
-  const version = resolveCoordPart(m[3]!, props);
+  const literal = m[3];
+  const concatVar = m[4];
+  if (literal === undefined && !concatVar) return null;
+  const version = concatVar ? props.get(concatVar) ?? null : resolveCoordPart(literal!, props);
   if (!group || !artifact || !version) return null;
-  const vm = /^\$\{(\w+)\}$/.exec(m[3]!);
-  return { group, artifact, version, property: vm?.[1] };
+  const vm = /^\$\{(\w+)\}$/.exec(literal ?? "");
+  return { group, artifact, version, property: vm?.[1] ?? concatVar };
 }
 
 /** The Spring Boot plugin id declaration: `id 'org.springframework.boot'` or `id("…")`. */
@@ -1807,16 +1812,16 @@ export interface BootPlatformBump {
 export function bumpGradlePlatform(platform: GradlePlatform, buildFile: string, newVersion: string): boolean {
   const dir = path.dirname(buildFile);
   if (platform.property) {
+    // gradle.properties first, else the inline def in the build file — same helper plugin bumps use.
+    if (!rewriteVersionProperty(buildFile, platform.property, platform.version, newVersion)) return false;
+    // Quarkus: keep quarkusPluginVersion in lockstep when it still equals the old version.
     const propsPath = path.join(dir, "gradle.properties");
-    if (!fs.existsSync(propsPath)) return false;
-    let text = fs.readFileSync(propsPath, "utf-8");
-    const lineRe = new RegExp(String.raw`^([ \t]*${escapeRegex(platform.property)}[ \t]*=[ \t]*)${escapeRegex(platform.version)}\s*$`, "m");
-    if (!lineRe.test(text)) return false;
-    text = text.replace(lineRe, `$1${newVersion}`);
-    const pluginRe = /^([ \t]*quarkusPluginVersion[ \t]*=[ \t]*)(\S+)\s*$/m;
-    const pm = pluginRe.exec(text);
-    if (pm?.[2] === platform.version) text = text.replace(pluginRe, `$1${newVersion}`);
-    fs.writeFileSync(propsPath, text, "utf-8");
+    if (fs.existsSync(propsPath)) {
+      const text = fs.readFileSync(propsPath, "utf-8");
+      const pluginRe = /^([ \t]*quarkusPluginVersion[ \t]*=[ \t]*)(\S+)\s*$/m;
+      const pm = pluginRe.exec(text);
+      if (pm?.[2] === platform.version) fs.writeFileSync(propsPath, text.replace(pluginRe, `$1${newVersion}`), "utf-8");
+    }
     return true;
   }
   let content = fs.readFileSync(buildFile, "utf-8");
@@ -2627,6 +2632,10 @@ export function applyBumps(
   }
 
   recordDroppedPins(result, dropped, shadowed);
+  if (bomManaged) {
+    const coveredDecls = removeCoveredAutoBumperDecls(content, bomManaged, protectedPins);
+    content = coveredDecls.content;
+  }
   result.direct.push(...catalogDirect, ...classified.direct);
   result.constrained.push(...pins.map(p => p.packageName));
   // A dependencyManagement pin written by this apply is a constraint too — credit it even when the
@@ -2643,6 +2652,47 @@ export function applyBumps(
   return result;
 }
 
+/**
+ * Drop `// auto-bumper` direct declarations whose version is at or below the platform BOM,
+ * including the marked version def when nothing else still references it. A declaration above
+ * the BOM, a package the BOM does not manage, and a protected pin stay. User lines are untouched.
+ */
+export function removeCoveredAutoBumperDecls(
+  content: string,
+  bomManaged: ReadonlyMap<string, string>,
+  protectedPins?: ReadonlySet<string>,
+): { content: string; removed: string[] } {
+  const vars = new Map<string, string>();
+  for (const line of content.split(/\r?\n/)) {
+    const decl = /^[ \t]*(?:def|val)\s+(\w+)\s*=\s*["']([^"']+)["'][ \t]*\/\/[ \t]*auto-bumper/.exec(line);
+    if (decl) vars.set(decl[1]!, decl[2]!);
+  }
+  const removed: string[] = [];
+  const dropVars = new Set<string>();
+  let out = content.replace(
+    /^[ \t]*implementation\(\s*["']([^"':]+):([^"':]+):([^"'\n]+)["']\s*\)[^\n]*\/\/[ \t]*auto-bumper[^\n]*\r?\n?/gm,
+    (line, group: string, artifact: string, raw: string) => {
+      const coord = `${group}:${artifact}`;
+      if (protectedPins?.has(coord)) return line;
+      const varMatch = /^\$\{(\w+)\}$/.exec(raw);
+      const version = varMatch ? vars.get(varMatch[1]!) : raw;
+      const bomVersion = bomManaged.get(coord);
+      if (!version || bomVersion === undefined || compareMavenVersion(bomVersion, version) < 0) return line;
+      if (varMatch) dropVars.add(varMatch[1]!);
+      removed.push(coord);
+      return "";
+    },
+  );
+  for (const name of dropVars) {
+    if (new RegExp(String.raw`\$\{${name}\}`).test(out)) continue;
+    out = out.replace(
+      new RegExp(String.raw`^[ \t]*(?:def|val)\s+${name}\s*=\s*["'][^"'\n]*["'][ \t]*\/\/[ \t]*auto-bumper[^\n]*\r?\n?`, "m"),
+      "",
+    );
+  }
+  return { content: out, removed };
+}
+
 /** True when a cleanup-only run (no bumps/excludes) still has stale or shadowed pins to drop. */
 function hasCleanupWork(
   content: string,
@@ -2651,6 +2701,7 @@ function hasCleanupWork(
 ): boolean {
   const stale = bomManaged ? findStaleManagedPins(content, bomManaged, protectedPins) : [];
   if (stale.length > 0) return true;
+  if (bomManaged && removeCoveredAutoBumperDecls(content, bomManaged, protectedPins).removed.length > 0) return true;
   return findShadowedManagedPins(content).some(s => !protectedPins?.has(s.packageName));
 }
 

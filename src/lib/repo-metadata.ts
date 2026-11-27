@@ -97,6 +97,43 @@ export function isPreReleaseOrSnapshot(version: string): boolean {
     /-b\d+(\.\d+)*$/i.test(version);
 }
 
+/** Opt-in bump stages. Least mature first: alpha, beta, milestone, rc. */
+export type PreReleaseStage = "alpha" | "beta" | "milestone" | "rc";
+
+/** CLI flag that consents to one stage. `-y` does not set these. */
+export const PRE_RELEASE_FLAG: Record<PreReleaseStage, string> = {
+  alpha: "--allow-alpha",
+  beta: "--allow-beta",
+  milestone: "--allow-milestone",
+  rc: "--allow-rc",
+};
+
+/**
+ * Stage of a pre-release, or null for a GA release and for pre-releases no flag
+ * accepts (SNAPSHOT, ea, dev, Java `-bNN`). `RC` and `CR` share the rc stage.
+ * Dash or dot qualifier (`4.0.0-M1`, `9.2.0.Beta1`).
+ */
+export function preReleaseStage(version: string): PreReleaseStage | null {
+  if (!isPreReleaseOrSnapshot(version)) return null;
+  if (/[.-](rc|cr)\d*$/i.test(version)) return "rc";
+  if (/[.-]milestone\d*$|[.-]m\d+$/i.test(version)) return "milestone";
+  if (/[.-]beta\d*$/i.test(version)) return "beta";
+  if (/[.-]alpha\d*$/i.test(version)) return "alpha";
+  return null;
+}
+
+/** Consent flag for this pre-release, or null when no flag accepts it. */
+export function preReleaseConsentFlag(version: string): string | null {
+  const stage = preReleaseStage(version);
+  return stage ? PRE_RELEASE_FLAG[stage] : null;
+}
+
+/** True when `version` is a pre-release of a stage the caller opted into. */
+export function preReleaseAllowed(version: string, allow: ReadonlySet<PreReleaseStage>): boolean {
+  const stage = preReleaseStage(version);
+  return stage !== null && allow.has(stage);
+}
+
 /** The qualifier after the last dash, e.g. "jre" in "33.6.0-jre". */
 function qualifierSuffix(version: string): string {
   const idx = version.lastIndexOf("-");

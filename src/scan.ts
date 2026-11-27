@@ -14,6 +14,7 @@ import { packagesNeedOrphanBridge } from "./lib/osv-package-bridge.ts";
 import { loadOrphanBridgedAdvisories } from "./lib/osv-orphan-cves.ts";
 import { loadLocalAdvisoriesForTarget } from "./lib/local-advisories.ts";
 import { loadSnykAdvisories } from "./lib/snyk-advisories.ts";
+import { assertSnykOnline, loadSnykCliAdvisories } from "./lib/snyk-cli.ts";
 import { unionAdvisory } from "./lib/advisory-merge.ts";
 import { readCacheFile, writeCacheFile, getCacheAgeMs, readCacheEtag, writeCacheEtag } from "./lib/osv-cache.ts";
 
@@ -64,6 +65,10 @@ export interface ScanOptions {
   offline?: boolean;
   /** Package coordinates to drop from findings before counting and reporting. */
   excludePackages?: string[];
+  /** Load advisories from the local `snyk test` CLI instead of OSV and supplemental sources. */
+  snyk?: boolean;
+  /** Forwarded to `snyk test --org` when `snyk` is set. */
+  snykOrg?: string;
 }
 
 export async function loadAdvisoriesForEcosystem(
@@ -292,38 +297,50 @@ export async function runAutoBumperScan(targetPath: string, opts: ScanOptions = 
     return { packages: [], findings: [], warnings, advisories: [], incomplete: incompleteTree, ...(unresolved ? { unresolved } : {}) };
   }
 
-  // Phase 2: Load advisories
-  let { allAdvData } = await loadAllAdvisories(
-    packages, resolvedTarget, setText, oraFactory, spinner, quietBanner, opts.offline,
-  );
-
-  // Bridge package-less OSV records (e.g. log4j CVEs) onto Maven coordinates.
-  if (!supplementalDisabled() && packagesNeedOrphanBridge(packages)) {
-    allAdvData = mergeAdvisories(allAdvData, await loadOrphanBridgedAdvisories(packages, { offline: opts.offline }));
-  }
-
-  // Phase 3: Reviewed GitHub Maven advisories (global list, incremental after the first pull)
-  let repoAdvisories: AdvisoryEntry[] = [];
+  // Phase 2: Load advisories. --snyk replaces the OSV dump and every supplemental source.
+  let combinedData: AdvisoryEntry[];
   let advisoryIncomplete = false;
-  const markAdvisoriesIncomplete = () => { advisoryIncomplete = true; };
-  if (!supplementalDisabled() && packages.some(pkg => pkg.ecosystem.toLowerCase() === "maven")) {
-    repoAdvisories = await loadSupplementalAdvisories(warnings, markAdvisoriesIncomplete, async onWarning => {
-      setText(opts.offline ? "Loading cached GitHub Maven advisories..." : "Loading GitHub Maven advisories...");
-      return loadRepoAdvisories({ setText, offline: opts.offline, onWarning, onIncomplete: markAdvisoriesIncomplete });
-    });
+  if (opts.snyk) {
+    try {
+      assertSnykOnline(opts.offline);
+      setText("Running snyk test...");
+      combinedData = await loadSnykCliAdvisories({ cwd: resolvedTarget, org: opts.snykOrg });
+    } catch (err) {
+      spinner?.stop();
+      throw err;
+    }
+  } else {
+    let { allAdvData } = await loadAllAdvisories(
+      packages, resolvedTarget, setText, oraFactory, spinner, quietBanner, opts.offline,
+    );
+
+    // Bridge package-less OSV records (e.g. log4j CVEs) onto Maven coordinates.
+    if (!supplementalDisabled() && packagesNeedOrphanBridge(packages)) {
+      allAdvData = mergeAdvisories(allAdvData, await loadOrphanBridgedAdvisories(packages, { offline: opts.offline }));
+    }
+
+    // Phase 3: Reviewed GitHub Maven advisories (global list, incremental after the first pull)
+    let repoAdvisories: AdvisoryEntry[] = [];
+    const markAdvisoriesIncomplete = () => { advisoryIncomplete = true; };
+    if (!supplementalDisabled() && packages.some(pkg => pkg.ecosystem.toLowerCase() === "maven")) {
+      repoAdvisories = await loadSupplementalAdvisories(warnings, markAdvisoriesIncomplete, async onWarning => {
+        setText(opts.offline ? "Loading cached GitHub Maven advisories..." : "Loading GitHub Maven advisories...");
+        return loadRepoAdvisories({ setText, offline: opts.offline, onWarning, onIncomplete: markAdvisoriesIncomplete });
+      });
+    }
+    // Phase 3b: Merge locally-vendored advisories (package dir + <target>/local-advisories)
+    const localAdvisories = loadLocalAdvisoriesForTarget(resolvedTarget);
+    if (localAdvisories.length > 0) {
+      setText(`Loaded ${localAdvisories.length} locally-vendored advisories`);
+    }
+    // Phase 3c: Snyk Open Source public advisories (per-package pages, cached per coordinate)
+    let snykAdvisories: AdvisoryEntry[] = [];
+    if (!supplementalDisabled()) {
+      snykAdvisories = await loadSupplementalAdvisories(warnings, markAdvisoriesIncomplete, onWarning =>
+        loadSnykAdvisories(packages, { offline: opts.offline, setText, onWarning, onIncomplete: markAdvisoriesIncomplete }));
+    }
+    combinedData = mergeAdvisories(allAdvData, [...repoAdvisories, ...snykAdvisories, ...localAdvisories]);
   }
-  // Phase 3b: Merge locally-vendored advisories (package dir + <target>/local-advisories)
-  const localAdvisories = loadLocalAdvisoriesForTarget(resolvedTarget);
-  if (localAdvisories.length > 0) {
-    setText(`Loaded ${localAdvisories.length} locally-vendored advisories`);
-  }
-  // Phase 3c: Snyk Open Source public advisories (per-package pages, cached per coordinate)
-  let snykAdvisories: AdvisoryEntry[] = [];
-  if (!supplementalDisabled()) {
-    snykAdvisories = await loadSupplementalAdvisories(warnings, markAdvisoriesIncomplete, onWarning =>
-      loadSnykAdvisories(packages, { offline: opts.offline, setText, onWarning, onIncomplete: markAdvisoriesIncomplete }));
-  }
-  const combinedData = mergeAdvisories(allAdvData, [...repoAdvisories, ...snykAdvisories, ...localAdvisories]);
 
   // Phase 4: Match & report — excluded coordinates are dropped before counting/reporting
   const allFindings = matchVulnerabilities(packages, combinedData);
@@ -335,7 +352,7 @@ export async function runAutoBumperScan(targetPath: string, opts: ScanOptions = 
 
   // Gradle runtime-only scans say so. A Maven pom scan must not wear that label.
   const gradleScopeNote = gradleScanScopeNote(packages, opts.gradleConfigurations);
-  reportStatus(spinner, findings, packages, allAdvData.length, gradleScopeNote);
+  reportStatus(spinner, findings, packages, combinedData.length, gradleScopeNote);
 
   return {
     packages,

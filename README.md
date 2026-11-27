@@ -15,7 +15,7 @@
 | Feature | Detail |
 |---------|--------|
 | **What it does** | Finds vulnerable dependencies → proposes minimal version bumps → edits your manifest files |
-| **How it knows** | OSV dumps, GitHub's reviewed Maven list, Snyk public pages, and local advisory files. Details below |
+| **How it knows** | OSV dumps, GitHub's reviewed Maven list, Snyk public pages, and local advisory files. `--snyk` uses the local Snyk CLI instead. Details below |
 | **Where data lives** | `.auto-bumper/db/` in the target project — `osv/` for advisory caches, `bom/` for platform BOM maps |
 | **Network needed?** | Only to refresh advisory data and, for Maven/Gradle, to look up published releases. `--offline` skips the network. Details below |
 | **LLM involved?** | No. Fix versions come from advisory metadata and, when OSV has no GA fix, from published releases |
@@ -27,6 +27,7 @@
 - Snyk's public per-package pages for Maven and npm. One request per unique package, cached 7 days.
 - Local files in the package `local-advisories/` and in `<project>/local-advisories/`, for disclosures the three sources above have not ingested yet.
 - `AUTO_BUMPER_SUPPLEMENTAL=off` (or `0` / `false`, case-insensitive) turns off GitHub, the orphan-CVE bridge, and Snyk. The scan then uses the OSV dump plus local advisories only.
+- `--snyk` on `scan` or `fix` skips every source above. Advisories come from a local `snyk test --all-projects --json`. Optional `--snyk-org=<id>` is forwarded as `--org`. Without `--snyk`, nothing changes.
 
 **Network**
 
@@ -34,6 +35,7 @@
 - Snyk: one public page per unique Maven/npm package not yet cached. Package coordinates are sent. Nothing else. 7-day TTL.
 - Matching runs on the local DB. The full dependency tree is never sent.
 - `--offline` skips the probes too.
+- `--snyk` is the exception: the local Snyk CLI sends the project to Snyk's API, and findings follow Snyk rather than the OSV mix. It cannot be combined with `--offline`. The Snyk CLI must already be on `PATH`.
 
 ---
 
@@ -74,6 +76,8 @@
 │  REPORTER (reporter.ts)                                             │
 │    --format markdown | json                                         │
 └─────────────────────────────────────────────────────────────────────┘
+
+`--snyk` skips the OSV cache and the supplemental sources. `snyk test` supplies the advisories. The matcher and the fixer stay the same, and each `fix` pass runs `snyk test` again.
 
 
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -128,7 +132,7 @@
 > bunx --package @elephantseed/auto-bumper fix -- ./my-project --apply --allow-major --allow-renames --allow-source-migrations --allow-downgrades -y
 > ```
 >
-> Written out in full so every consent is visible at a glance — `-y` alone sets all of these (plus `--apply-excludes`). The command never passes `--force-exclude` (those stay refused when other packages still need the library) or `--latest`. `--dry-run` still only prints the plan.
+> Written out in full so every consent is visible at a glance — `-y` alone sets all of these (plus `--apply-excludes`). The command never passes `--force-exclude` (those stay refused when other packages still need the library), `--latest`, or the pre-release flags (`--allow-alpha`, `--allow-beta`, `--allow-milestone`, `--allow-rc`). `--dry-run` still only prints the plan.
 >
 > Each edited file gets a `.auto-bumper-bak` backup first — review with `git diff` afterwards.
 
@@ -205,7 +209,7 @@ bun run security:fix -- . --dry-run
 - `fix --dry-run` shows the plan. Nothing is written.
 - `fix --apply` backs up each manifest (`.auto-bumper-bak`), writes the plan, and re-scans until clean or stalled (default cap 10, `--max-iterations`). The backup is restored on failure.
 - A major bump, a coordinate rename, or a source migration still needs its own flag: `--allow-major`, `--allow-renames`, `--allow-source-migrations`.
-- `-y` / `--yes` says yes to those three, plus `--allow-downgrades` and `--apply-excludes`.
+- `-y` / `--yes` says yes to those three, plus `--allow-downgrades` and `--apply-excludes`. It does not set `--allow-alpha`, `--allow-beta`, `--allow-milestone`, or `--allow-rc`.
 - Later passes ask again on a terminal unless those flags are set.
 - Exit stays 0 when vulnerabilities remain, a downgrade was rolled back, a `--latest` target did not resolve, or a downgrade was left unverified. `--strict` exits 1 in those cases.
 
@@ -236,7 +240,16 @@ A package with no fixed version in OSV is reported, not bumped. The two ways out
 - The same refusal applies when project source imports that Maven group. The classpath graph does not see a direct source import.
 - `--force-exclude=group:artifact` (repeatable) accepts either risk.
 
-**Pre-release fixes.** An OSV `fixed` version that is itself a pre-release (for example `9.2.0.Beta1`) is unfixable the same way: never bumped. The Unfixable line names it (`no GA fix available; only pre-release X fixes this`). Accepting one is a manual edit, or an exclude.
+**Pre-release fixes.** An OSV `fixed` version that is a pre-release is a bump target only when you opt in for that stage. The flags are independent. `-y` does not turn them on. A bump that crosses a major still needs `--allow-major`. When a GA fix also exists, the GA wins.
+
+| Flag | Accepts | Example |
+|------|---------|---------|
+| `--allow-alpha` | alpha | `1.0.0-alpha1` |
+| `--allow-beta` | beta | `9.2.0.Beta1` |
+| `--allow-milestone` | milestone (`M` or `milestone`) | `4.0.0-M1` |
+| `--allow-rc` | release candidate (`RC` or `CR`) | `4.0.0-RC1` |
+
+Maturity, least to most: alpha, beta, milestone, RC, then GA. SNAPSHOT, early-access, dev, and Java `-bNN` builds stay blocked. Downgrades, `--latest`, platform BOM selection, and family-line picks stay GA-only. Without the matching flag the Unfixable line names the pre-release and the flag that would accept it.
 
 **Unpublished targets** (Maven/Gradle). When an advisory's fixed version is not published bare in any of the project's repositories, the tool first looks for that release's build variants (`-jre`, `-android` — guava publishes only variant builds) and re-targets to a published one, preferring the installed version's own variant line. Only when no usable release exists is the bump skipped and listed under `Skipped unpublished targets`; the vulnerability stays in Remaining until a usable release is available from the project's repositories.
 
@@ -411,7 +424,11 @@ fix [path] [options]
 | `[path]` | `.` | Project directory |
 | `--dry-run` | false | Show plan without modifying files |
 | `--apply` | false | Write changes, then re-scan until clean or stalled (`--max-iterations`, default 10) |
-| `-y`, `--yes` | false | Say yes to every consent prompt. Same as `--apply --allow-major --allow-renames --allow-source-migrations --allow-downgrades --apply-excludes`. Does not set `--force-exclude` or `--latest`. With `--dry-run`, still only prints the plan |
+| `-y`, `--yes` | false | Say yes to every consent prompt. Same as `--apply --allow-major --allow-renames --allow-source-migrations --allow-downgrades --apply-excludes`. Does not set `--force-exclude`, `--latest`, `--allow-alpha`, `--allow-beta`, `--allow-milestone`, or `--allow-rc`. With `--dry-run`, still only prints the plan |
+| `--allow-alpha` | false | Bump to an alpha fixed version when that is the only fix. A GA fix still wins. A major jump still needs `--allow-major` |
+| `--allow-beta` | false | Bump to a beta fixed version when that is the only fix. Same GA and major rules as `--allow-alpha` |
+| `--allow-milestone` | false | Bump to a milestone fixed version (`4.0.0-M1`) when that is the only fix. Same GA and major rules as `--allow-alpha` |
+| `--allow-rc` | false | Bump to an RC or CR fixed version when that is the only fix. Same GA and major rules as `--allow-alpha` |
 | `--latest` | false | Maven/Gradle only — also bump every directly declared dependency to its newest non-prerelease (project repos, then Maven Central). Majors still need `--allow-major`; unresolvable targets roll back. Requires network (not with `--offline`) |
 | `--allow-major` | false | Skip interactive prompts for major version changes — bumps and downgrades that cross a major boundary |
 | `--allow-downgrades` | false | Maven/Gradle. Apply a GA downgrade when OSV has no fixed version. Rules are under **Unfixable packages**. Needs network (not with `--offline`) |
@@ -530,7 +547,7 @@ const npmOnly = await runAutoBumperScan("/path/to/project", {
 | **scan** | `runAutoBumperScan()` — full scan pipeline (advisory loading, matching, reporting) |
 | **ghsa** | `loadRepoAdvisories()` — reviewed Maven advisories from `GET /advisories?ecosystem=maven`. The first pull caches the list; later pulls send only `updated>=` the last sync. The query never includes your package names |
 | **local-advisories** | `loadLocalAdvisories()`, `loadLocalAdvisoriesForTarget()`, `getLocalAdvisoriesDir()` — OSV-format JSON in the package `local-advisories/` plus `<target>/local-advisories/`; always loaded, no network involved |
-| **fixer** | `buildFixPlan(findings[], advisories?, classpath?)` → `{ fixable[], unfixable[], renames[] }` — a cross-major target that would split a co-versioned family (jetty, netty, vertx, jackson) is clamped to the best same-line fix or reported unfixable. An end-of-life line can be migrated as a whole family instead |
+| **fixer** | `buildFixPlan(findings[], advisories?, classpath?, options?)` → `{ fixable[], unfixable[], renames[] }` — a cross-major target that would split a co-versioned family (jetty, netty, vertx, jackson) is clamped to the best same-line fix or reported unfixable. An end-of-life line can be migrated as a whole family instead. `options.allowPreRelease` opts in to `alpha`, `beta`, `milestone`, or `rc` fixed versions; a GA fix still wins |
 | **matcher** | `matchVulnerabilities(packages[], advisories[])` → `Finding[]` |
 | **reporter** | `reportMarkdown()`, `reportJson()`, `reportSummary()` |
 | **editors** | `applyNpmBumps()`, `applyCargoBumps()`, `applyMavenBumps()`, etc. |
@@ -568,7 +585,7 @@ const npmOnly = await runAutoBumperScan("/path/to/project", {
   - A failed fetch keeps the last cache and does not move the cursor.
   - `GITHUB_TOKEN` or `GH_TOKEN` raises the unauthenticated rate limit. The first full pull is many pages. A rejected token is retried once anonymously, and later requests in that run stay anonymous.
   - `--offline` reads the cache and does not call GitHub.
-- **Snyk public advisories (Maven and npm).** One public page per unique scanned package, cached under `snyk/` for 7 days. A package absent from Snyk is cached as empty.
+- **Snyk public advisories (Maven and npm).** One public page per unique scanned package, cached under `snyk/` for 7 days. A package absent from Snyk is cached as empty. `--snyk` does not read or write this cache.
   - Converted to OSV. The id is the first CVE alias when one exists, otherwise the SNYK id. The same CVE on several packages keeps every affected package.
   - Severity uses the page's numeric CVSS score when present. Otherwise critical / high / medium / low map to 9.0 / 7.5 / 4.0 / 3.0. A missing label maps to 3.0.
   - A failed fetch serves the stale cache when one exists (logged, no warning).
@@ -606,6 +623,7 @@ What each data source does offline:
 | Orphan-CVE bridge (Maven) | Same as above | Local cache or empty — never fetched |
 | GitHub reviewed Maven advisories | Full list on first pull, then `updated>=` cursor. On fetch failure the last cache is used and the cursor stays put. `GITHUB_TOKEN` or `GH_TOKEN` is sent when set. Fetch failure with no cache is an incomplete scan (exit 2, not clean) | Cache is read. A missing cache is a warning, not a download |
 | Snyk public per-package advisories (Maven + npm) | One page fetch per unique package not yet cached (7-day TTL). Fetch failure serves the stale cache; with no cache it is one aggregated warning, those packages go unmatched, and the scan is incomplete | Caches are read **regardless of TTL**. Never-fetched packages → "cache missing" warning, no download |
+| `--snyk` (local Snyk CLI) | `snyk test` sends the project to Snyk's API. OSV, GitHub, Snyk page caches, and vendored advisories are not used | Not supported. `scan` / `fix` exit 2 |
 
 Practical notes:
 
@@ -641,7 +659,7 @@ bunx --package @elephantseed/auto-bumper scan -- . --format=json | \
 
 ## Security Model
 
-- **No telemetry** — no usage analytics. Supplemental advisories do make outbound requests: OSV dump downloads, GitHub's public Maven advisory list, and one Snyk page per unique Maven/npm package (coordinates only). Set `AUTO_BUMPER_SUPPLEMENTAL=off` to skip GitHub, the orphan-CVE bridge, and Snyk
+- **No telemetry** — no usage analytics. Supplemental advisories do make outbound requests: OSV dump downloads, GitHub's public Maven advisory list, and one Snyk page per unique Maven/npm package (coordinates only). Set `AUTO_BUMPER_SUPPLEMENTAL=off` to skip GitHub, the orphan-CVE bridge, and Snyk. `--snyk` is separate: it runs the local Snyk CLI, which sends the project to Snyk's API
 - **No LLM** — fix versions come from advisory metadata and published releases, not a model
 - **No account required** — GitHub's advisory list is public. `GITHUB_TOKEN` or `GH_TOKEN` is optional and only raises the rate limit
 - **Backups first** — every edit creates a `.auto-bumper-bak` (legacy `.depender-bak` still restored)

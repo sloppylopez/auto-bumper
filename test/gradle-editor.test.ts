@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AUTO_DEPENDER_GRADLE_MARKER_BEGIN, AUTO_DEPENDER_GRADLE_MARKER_END, GRADLE_MARKER_BEGIN, GRADLE_MARKER_END } from "../src/lib/brand.ts";
-import { applyBumps, applyRenames, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, normalizeManagedDeclLines, parseUserForces, predictAlignedChecks, readDeclaredVersion, relinkManagedConstraintVersions, removeManagedPin, upsertPublishedPomDecls, usesMavenPublish } from "../src/lib/gradle-editor.ts";
+import { applyBumps, applyRenames, bumpGradlePlatform, detectGradlePlatform, findShadowedManagedPins, findStaleManagedPins, hasEnforcedPlatform, hasSpringDependencyManagement, normalizeManagedDeclLines, parseUserForces, predictAlignedChecks, readDeclaredVersion, relinkManagedConstraintVersions, removeCoveredAutoBumperDecls, removeManagedPin, upsertPublishedPomDecls, usesMavenPublish } from "../src/lib/gradle-editor.ts";
 
 function withTempGradle(content: string, run: (filePath: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-bumper-gradle-"));
@@ -195,6 +195,53 @@ describe("platform policy", () => {
     });
     withTempGradle("plugins { id 'java' }\n", filePath => {
       expect(detectGradlePlatform(filePath)).toBeNull();
+    });
+  });
+
+  const BOOT_DEF_BUILD = [
+    'plugins { id "org.springframework.boot" version "4.1.1" }',
+    "",
+    'def spring_boot_version = "4.1.1"',
+    "",
+    "dependencies {",
+    '    implementation(enforcedPlatform("org.springframework.boot:spring-boot-dependencies:" + spring_boot_version)) {',
+    '        exclude group: "ch.qos.logback", module: "logback-classic"',
+    "    }",
+    "}",
+  ].join("\n");
+
+  it("detects a concatenated-version platform backed by an inline def", () => {
+    withTempGradle(BOOT_DEF_BUILD, filePath => {
+      expect(detectGradlePlatform(filePath)).toEqual({
+        group: "org.springframework.boot",
+        artifact: "spring-boot-dependencies",
+        version: "4.1.1",
+        property: "spring_boot_version",
+      });
+    });
+  });
+
+  it("rewrites an inline-def platform version when bumping the platform", () => {
+    withTempGradle(BOOT_DEF_BUILD, filePath => {
+      const platform = detectGradlePlatform(filePath);
+      expect(platform).not.toBeNull();
+      expect(bumpGradlePlatform(platform!, filePath, "4.1.3")).toBe(true);
+      expect(fs.readFileSync(filePath, "utf-8")).toContain('def spring_boot_version = "4.1.3"');
+    });
+  });
+
+  it("bumps a concatenated Boot platform (def and plugins block) in lockstep for boot-module fixes", () => {
+    withTempGradle(BOOT_DEF_BUILD, filePath => {
+      const result = applyBumps(filePath, [{
+        packageName: "org.springframework.boot:spring-boot-actuator",
+        targetVersion: "4.1.3",
+        because: ["SNYK-JAVA-EXAMPLE-1"],
+        installedVersion: "4.1.1",
+      }]);
+      const content = fs.readFileSync(filePath, "utf-8");
+      expect(content).toContain('def spring_boot_version = "4.1.3"');
+      expect(content).toMatch(/id\s*["']org\.springframework\.boot["']\s+version\s*["']4\.1\.3["']/);
+      expect(result.direct.some(e => e.startsWith("org.springframework.boot:spring-boot-actuator:"))).toBe(true);
     });
   });
 
@@ -1659,6 +1706,99 @@ describe("legacy managed-block brands", () => {
     ].join("\n");
     const stale = findStaleManagedPins(content, new Map([["ch.qos.logback:logback-classic", "1.6.5"]]));
     expect(stale).toEqual([{ packageName: "ch.qos.logback:logback-classic", version: "1.3.0", bomVersion: "1.6.5" }]);
+  });
+
+  it("drops a pin and a marked direct declaration already covered by an imported BOM version", () => {
+    const build = [
+      'def springCoreVersion = "7.0.11" // auto-bumper',
+      'def guavaVersion = "33.7.2-jre" // auto-bumper',
+      "",
+      "dependencies {",
+      '    implementation(enforcedPlatform("org.springframework.boot:spring-boot-dependencies:4.1.3"))',
+      '    implementation("org.springframework:spring-core:${springCoreVersion}") // auto-bumper',
+      '    implementation("com.google.guava:guava:${guavaVersion}") // auto-bumper',
+      "}",
+      "",
+      GRADLE_MARKER_BEGIN,
+      "dependencies {",
+      "    constraints {",
+      "        implementation(\"org.springframework:spring-core:${springCoreVersion}\") { because 'family alignment with spring-framework' }",
+      "        implementation(\"com.google.guava:guava:${guavaVersion}\") { because 'CVE-2026-102554' }",
+      "    }",
+      "}",
+      "configurations.all {",
+      "    resolutionStrategy {",
+      "        force \"org.springframework:spring-core:${springCoreVersion}\"",
+      "        force \"com.google.guava:guava:${guavaVersion}\"",
+      "    }",
+      "}",
+      GRADLE_MARKER_END,
+    ].join("\n");
+    const bom = new Map([["org.springframework:spring-core", "7.0.11"]]);
+    withTempGradle(build, filePath => {
+      applyBumps(filePath, [], [], bom);
+      const content = readGradle(filePath);
+      expect(content).not.toContain("spring-core");
+      expect(content).not.toContain("springCoreVersion");
+      expect(content).toContain("com.google.guava:guava");
+      expect(content).toContain("guavaVersion");
+    });
+    const kept = removeCoveredAutoBumperDecls(build, bom);
+    expect(kept.removed).toEqual(["org.springframework:spring-core"]);
+    expect(kept.content).toContain("guava");
+  });
+
+  it("does not fan a covered Spring fix out into a family constraint block", () => {
+    withTempGradle(
+      [
+        'def springboot_version = "4.1.3"',
+        'plugins { id "org.springframework.boot" version "4.1.3" }',
+        "dependencies {",
+        '    implementation (enforcedPlatform("org.springframework.boot:spring-boot-dependencies:" + springboot_version))',
+        "}",
+      ].join("\n"),
+      filePath => {
+        const bom = new Map([
+          ["org.springframework:spring-web", "7.0.11"],
+          ["org.springframework:spring-core", "7.0.11"],
+          ["org.springframework:spring-aop", "7.0.11"],
+          ["org.springframework:spring-beans", "7.0.11"],
+        ]);
+        const classpath = ["spring-web", "spring-core", "spring-aop", "spring-beans"].map(artifact => ({
+          name: `org.springframework:${artifact}`,
+          version: "7.0.5",
+          configurations: ["runtimeClasspath"],
+        }));
+        const result = applyBumps(filePath, [{
+          packageName: "org.springframework:spring-web",
+          targetVersion: "7.0.11",
+          because: ["CVE-test"],
+          installedVersion: "7.0.5",
+        }], [], bom, undefined, classpath);
+        const content = readGradle(filePath);
+        expect(result.constrained).toEqual([]);
+        expect(content).not.toContain("constraints");
+        expect(content).not.toContain("org.springframework:spring-");
+      },
+    );
+  });
+
+  it("does not pin a bump the BOM already manages", () => {
+    withTempGradle(
+      `dependencies {
+    implementation(enforcedPlatform("org.springframework.boot:spring-boot-dependencies:4.1.3"))
+}`,
+      filePath => {
+        const result = applyBumps(filePath, [{
+          packageName: "org.springframework:spring-core",
+          targetVersion: "7.0.11",
+          because: ["CVE-test"],
+          installedVersion: "7.0.5",
+        }], [], new Map([["org.springframework:spring-core", "7.0.11"]]));
+        expect(result.constrained).not.toContain("org.springframework:spring-core");
+        expect(readGradle(filePath)).not.toContain("spring-core");
+      },
+    );
   });
 
   it("removeManagedPin clears a package from every managed block", () => {
