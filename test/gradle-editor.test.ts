@@ -465,6 +465,80 @@ describe("applyRenames", () => {
     );
   });
 
+  it("does not drag a shared Jackson 2 variable onto the Jackson 3 version", () => {
+    withTempGradle(
+      `def jackson_core_bom_version = "2.22.3"
+
+dependencies {
+    implementation(enforcedPlatform("com.fasterxml.jackson:jackson-bom:" + jackson_core_bom_version))
+    implementation "com.fasterxml.jackson.core:jackson-core:\${jackson_core_bom_version}"
+    implementation "com.fasterxml.jackson.core:jackson-databind:\${jackson_core_bom_version}"
+}`,
+      filePath => {
+        applyRenames(filePath, [{
+          fromPackage: "com.fasterxml.jackson.core:jackson-databind",
+          toPackage: "tools.jackson.core:jackson-databind",
+          targetVersion: "3.3.0",
+          because: ["CVE-2026-110879"],
+        }]);
+        const content = readGradle(filePath);
+        expect(content).toContain('jackson_core_bom_version = "2.22.3"');
+        expect(content).toContain('enforcedPlatform("com.fasterxml.jackson:jackson-bom:" + jackson_core_bom_version)');
+        expect(content).toContain(`implementation "com.fasterxml.jackson.core:jackson-core:\${jackson_core_bom_version}"`);
+        expect(content).toContain("tools.jackson.core:jackson-databind:3.3.0");
+        expect(content).not.toContain("com.fasterxml.jackson.core:jackson-databind");
+        expect(content).not.toContain('jackson_core_bom_version = "3.3.0"');
+      },
+    );
+  });
+
+  it("lifts the rest of the Jackson 3 family to the renamed databind version", () => {
+    withTempGradle(
+      `def jacksonBomVersion = "3.2.4" // auto-bumper
+def jackson_core_bom_version = "2.22.3"
+
+dependencies {
+    implementation(enforcedPlatform("com.fasterxml.jackson:jackson-bom:" + jackson_core_bom_version))
+    implementation "com.fasterxml.jackson.core:jackson-core:\${jackson_core_bom_version}"
+    implementation "com.fasterxml.jackson.core:jackson-databind:\${jackson_core_bom_version}"
+    implementation("tools.jackson:jackson-bom:\${jacksonBomVersion}") // auto-bumper
+    implementation "tools.jackson.core:jackson-core:3.2.4"
+}
+
+// auto-bumper:begin managed constraints (auto-generated, do not edit)
+dependencies {
+    constraints {
+        implementation("tools.jackson:jackson-bom:\${jacksonBomVersion}") { because 'family alignment with jackson3' }
+        implementation('tools.jackson.core:jackson-core:3.2.4') { because 'family alignment with jackson3' }
+    }
+}
+configurations.all {
+    resolutionStrategy {
+        force "tools.jackson:jackson-bom:\${jacksonBomVersion}"
+        force 'tools.jackson.core:jackson-core:3.2.4'
+    }
+}
+// auto-bumper:end
+`,
+      filePath => {
+        applyRenames(filePath, [{
+          fromPackage: "com.fasterxml.jackson.core:jackson-databind",
+          toPackage: "tools.jackson.core:jackson-databind",
+          targetVersion: "3.3.0",
+          because: ["CVE-2026-110879"],
+        }]);
+        const content = readGradle(filePath);
+        expect(content).toContain('jackson_core_bom_version = "2.22.3"');
+        expect(content).toContain(`com.fasterxml.jackson.core:jackson-core:\${jackson_core_bom_version}`);
+        expect(content).toContain('jacksonBomVersion = "3.3.0"');
+        expect(content).toContain("tools.jackson.core:jackson-core:3.3.0");
+        expect(content).toContain("tools.jackson.core:jackson-databind:3.3.0");
+        expect(content).not.toContain("3.2.4");
+        expect(content).not.toContain("com.fasterxml.jackson.core:jackson-databind");
+      },
+    );
+  });
+
   it("renames coords and bumps shared version variable", () => {
     withTempGradle(
       `def jackson_version = "2.21.4"

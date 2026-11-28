@@ -694,6 +694,39 @@ function dropUnresolvable<T extends { packageName: string; targetVersion?: strin
   return kept;
 }
 
+/**
+ * A known coordinate move with no fixed version (empty target) takes the newest published
+ * GA release of the successor. If that lookup fails, the finding goes back to unfixable
+ * instead of disappearing.
+ */
+async function resolveOpenRenameTargets(plan: FixPlan, projects: ProjectInfo[]): Promise<void> {
+  const project = projects.find(isMavenLike);
+  const unresolved: FixCandidate[] = [];
+  for (const rename of plan.renames) {
+    if (rename.targetVersion || !rename.renameTo) {
+      if (!rename.targetVersion) unresolved.push(rename);
+      continue;
+    }
+    if (!project) {
+      unresolved.push(rename);
+      continue;
+    }
+    const latest = await findLatestAvailableVersion(project.manifestPath, project.kind, rename.renameTo, "0");
+    if (!latest.version) {
+      unresolved.push(rename);
+      continue;
+    }
+    rename.targetVersion = latest.version;
+    rename.isMajor = majorOf(latest.version) !== majorOf(rename.installedVersion);
+  }
+  if (unresolved.length === 0) return;
+  const dropped = new Set(unresolved);
+  plan.renames = plan.renames.filter(r => !dropped.has(r));
+  for (const rename of unresolved) {
+    plan.unfixable.push({ ...rename, targetVersion: null, renameTo: undefined, isRename: false });
+  }
+}
+
 /** Re-target an applied bump to the smallest repository version above the failed one; true on success. */
 async function reTargetUnresolvable(r: AppliedBump, project: ProjectInfo & { kind: "maven" | "gradle" }, appliedKeys: Set<string>): Promise<boolean> {
   const next = await findNextAvailableVersion(project.manifestPath, project.kind, r.packageName, r.to);
@@ -1990,6 +2023,7 @@ async function buildPassPlan(ctx: FixLoopContext, scan: ScanPassResult, latestCa
   // The planning spinner dies when a note line is printed and resumes on the next text change.
   const spin = (text: string) => { if (ctx.planSpinner) ctx.planSpinner.text = text; };
 
+  await resolveOpenRenameTargets(plan, ctx.projects);
   await promoteLastAffectedFixes(plan, ctx.projects, advisories, versionsFor);
   spin("Analyzing fix candidates…"); // resumes if the promotion notes above printed
   await promoteDowngradeFixes(plan, ctx.projects, advisories, versionsFor, classpath);

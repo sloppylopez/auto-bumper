@@ -54,6 +54,23 @@ describe("detectMavenRenames", () => {
     expect(renames[0].targetVersion).toBe("3.1.4");
   });
 
+  it("suggests the known rename when the advisory has no fixed version", () => {
+    const finding: Finding = {
+      ...jacksonFinding,
+      installedVersion: "2.22.3",
+      fixedVersions: [],
+      lastAffected: "2.22.3",
+      vulnerableRange: "2.22.3",
+    };
+    const renames = detectMavenRenames([finding], []);
+    expect(renames.length).toBe(1);
+    expect(renames[0].toPackage).toBe("tools.jackson.core:jackson-databind");
+    const plan = buildFixPlan([finding], []);
+    expect(plan.fixable).toEqual([]);
+    expect(plan.unfixable).toEqual([]);
+    expect(plan.renames[0].renameTo).toBe("tools.jackson.core:jackson-databind");
+  });
+
   it("skips rename when same-major in-place fix exists", () => {
     const finding: Finding = {
       ...jacksonFinding,

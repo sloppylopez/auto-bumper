@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { findVersionCatalog } from "./gradle-catalog.ts";
-import { alignFamilyBumps, familyOf } from "./fixer.ts";
+import { alignFamilyBumps, familyOf, majorOf } from "./fixer.ts";
 import { compareMavenVersion } from "./matcher.ts";
 import {
   isJackson3AnnotationsCoord,
@@ -241,6 +241,7 @@ function rewriteRename(
   content: string,
   rename: RenameRequest,
   warnings: string[],
+  renames: RenameRequest[] = [],
 ): { content: string; changed: boolean } {
   const [fromGroup, fromArt] = rename.fromPackage.split(":");
   const [toGroup, toArt] = rename.toPackage.split(":");
@@ -254,7 +255,20 @@ function rewriteRename(
     targetVersion: rename.targetVersion,
     because: rename.because,
   };
-  let { content: next, changed } = rewriteDirect(content, bumpFrom, warnings);
+  // A shared def also feeds coordinates this rename does not move (Jackson 2 BOM +
+  // jackson-core on ${jackson_core_bom_version}). Bumping the def drags those to a
+  // version that does not exist on the old coordinate. Detach this one declaration.
+  const sharedVar = sharedVersionVar(content, rename.fromPackage);
+  let next = content;
+  let changed = false;
+  if (sharedVar && variableStaysShared(content, sharedVar, rename, renames)) {
+    const detached = detachRenamedVariable(content, rename.fromPackage, rename.toPackage, sharedVar, rename.targetVersion);
+    next = detached.content;
+    changed = detached.changed;
+  }
+  const directFrom = rewriteDirect(next, bumpFrom, warnings);
+  next = directFrom.content;
+  if (directFrom.changed) changed = true;
 
   const fromCoord = `${fromGroup}:${fromArt}`;
   const toCoord = `${toGroup}:${toArt}`;
@@ -281,6 +295,82 @@ function rewriteRename(
   next = afterSwap.content;
   if (afterSwap.changed) changed = true;
 
+  return { content: next, changed };
+}
+
+/** Version variable on `"group:artifact:${var}"` for this coordinate, if any. */
+function sharedVersionVar(content: string, packageName: string): string | null {
+  const [group, artifact] = packageName.split(":");
+  if (!group || !artifact) return null;
+  const ref = new RegExp(
+    String.raw`["']${escapeRegex(group)}:${escapeRegex(artifact)}:\$\{(\w+)\}["']`,
+  ).exec(content);
+  return ref?.[1] ?? null;
+}
+
+/** Every group:artifact whose version expression uses this variable. */
+function variableOwners(content: string, varName: string): Set<string> {
+  const v = escapeRegex(varName);
+  const owners = new Set<string>();
+  const patterns = [
+    new RegExp(String.raw`["']([\w.-]+):([\w.-]+):\$\{${v}\}["']`, "g"),
+    new RegExp(String.raw`["']([\w.-]+):([\w.-]+):["']\s*\+\s*${v}\b`, "g"),
+    new RegExp(
+      String.raw`group\s*[:=]\s*["']([\w.-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.-]+)["']\s*,\s*version\s*[:=]\s+${v}\b`,
+      "g",
+    ),
+  ];
+  for (const re of patterns) {
+    for (const match of content.matchAll(re)) owners.add(`${match[1]}:${match[2]}`);
+  }
+  return owners;
+}
+
+/**
+ * True when some coordinate that this rename batch leaves in place still reads the variable.
+ * A `mavenBom` of com.fasterxml.jackson:jackson-bom does not count: that line is removed
+ * for a tools.jackson migration.
+ */
+function variableStaysShared(
+  content: string,
+  varName: string,
+  rename: RenameRequest,
+  renames: RenameRequest[],
+): boolean {
+  const allowed = new Set<string>([rename.fromPackage, rename.toPackage]);
+  for (const other of renames) {
+    allowed.add(other.fromPackage);
+    allowed.add(other.toPackage);
+  }
+  const dropMavenBom = renames.some(r => r.toPackage.startsWith("tools.jackson.core"))
+    && /^[ \t]*mavenBom[ \t]+["']com\.fasterxml\.jackson:jackson-bom:/m.test(content);
+  for (const owner of variableOwners(content, varName)) {
+    if (allowed.has(owner)) continue;
+    if (dropMavenBom && owner === "com.fasterxml.jackson:jackson-bom") continue;
+    return true;
+  }
+  return false;
+}
+
+/** Point one `${var}` declaration at the new coordinate and a literal version. The def stays. */
+function detachRenamedVariable(
+  content: string,
+  fromPackage: string,
+  toPackage: string,
+  varName: string,
+  targetVersion: string,
+): { content: string; changed: boolean } {
+  const [group, artifact] = fromPackage.split(":");
+  if (!group || !artifact) return { content, changed: false };
+  const re = new RegExp(
+    String.raw`(["'])${escapeRegex(group)}:${escapeRegex(artifact)}:\$\{${escapeRegex(varName)}\}\1`,
+    "g",
+  );
+  let changed = false;
+  const next = content.replace(re, (_match, quote) => {
+    changed = true;
+    return `${quote}${toPackage}:${targetVersion}${quote}`;
+  });
   return { content: next, changed };
 }
 
@@ -417,6 +507,90 @@ function dropJackson2Superseded(
     }
   }
   return dropped;
+}
+
+/** Highest Jackson 3 pin in this block. Annotations stay on the 2.x line and are ignored. */
+function jackson3FamilyTarget(
+  entries: Map<string, { version: string; because: string }>,
+  forceMap: Map<string, string>,
+  dmPinMap: Map<string, { version: string; because: string }>,
+): string | null {
+  let max: string | null = null;
+  const consider = (pkg: string, version: string) => {
+    if (familyOf(pkg)?.name !== "jackson3") return;
+    if (pkg === "tools.jackson.core:jackson-annotations") return;
+    if (!/^\d/.test(version)) return;
+    if (max === null || compareMavenVersion(version, max) > 0) max = version;
+  };
+  for (const [pkg, e] of entries) consider(pkg, e.version);
+  for (const [pkg, version] of forceMap) consider(pkg, version);
+  for (const [pkg, e] of dmPinMap) consider(pkg, e.version);
+  return max;
+}
+
+/**
+ * Jackson 3 artifacts share one release. A databind pin at 3.3.0 must not leave
+ * jackson-core or the BOM forced at 3.2.4. Same major only — never pull 2.x up.
+ */
+function alignPinnedJackson3(
+  entries: Map<string, { version: string; because: string }>,
+  forceMap: Map<string, string>,
+  dmPinMap: Map<string, { version: string; because: string }>,
+): void {
+  const max = jackson3FamilyTarget(entries, forceMap, dmPinMap);
+  if (!max) return;
+  const maxMajor = majorOf(max);
+  const lower = (version: string) => /^\d/.test(version) && majorOf(version) === maxMajor && compareMavenVersion(version, max) < 0;
+  for (const [pkg, e] of entries) {
+    if (familyOf(pkg)?.name !== "jackson3" || !lower(e.version)) continue;
+    entries.set(pkg, { version: max, because: e.because });
+  }
+  for (const [pkg, version] of forceMap) {
+    if (familyOf(pkg)?.name !== "jackson3" || !lower(version)) continue;
+    forceMap.set(pkg, max);
+  }
+  for (const [pkg, e] of dmPinMap) {
+    if (familyOf(pkg)?.name !== "jackson3" || !lower(e.version)) continue;
+    dmPinMap.set(pkg, { version: max, because: e.because });
+  }
+}
+
+/**
+ * Direct Jackson 3 declarations outside the managed block follow the family's highest pin.
+ * A variable shared with Jackson 2 (`jackson_core_bom_version` on com.fasterxml) is left alone.
+ */
+function raiseJackson3Directs(content: string, max: string): string {
+  const maxMajor = majorOf(max);
+  let next = content.replace(
+    /(["'])(tools\.jackson(?:\.[\w-]+)*):([\w.-]+):(\d[^"'\s]*)\1/g,
+    (match, quote, group, artifact, version) => {
+      const pkg = `${group}:${artifact}`;
+      if (familyOf(pkg)?.name !== "jackson3") return match;
+      if (majorOf(version) !== maxMajor || compareMavenVersion(version, max) >= 0) return match;
+      return `${quote}${group}:${artifact}:${max}${quote}`;
+    },
+  );
+  const varRefs = /["'](tools\.jackson(?:\.[\w-]+)*):([\w.-]+):\$\{(\w+)\}["']/g;
+  const vars = new Set<string>();
+  for (const match of next.matchAll(varRefs)) {
+    if (familyOf(`${match[1]}:${match[2]}`)?.name === "jackson3") vars.add(match[3]!);
+  }
+  for (const varName of vars) {
+    let jackson3Only = true;
+    for (const owner of variableOwners(next, varName)) {
+      if (familyOf(owner)?.name !== "jackson3") {
+        jackson3Only = false;
+        break;
+      }
+    }
+    if (!jackson3Only) continue;
+    const defRe = new RegExp(String.raw`((?:def|val)\s+${escapeRegex(varName)}\s*=\s*["'])([^"']+)(["'])`);
+    next = next.replace(defRe, (match, pre, oldVer, close) => {
+      if (majorOf(oldVer) !== maxMajor || compareMavenVersion(oldVer, max) >= 0) return match;
+      return `${pre}${max}${close}`;
+    });
+  }
+  return next;
 }
 
 /** Drop the old Jackson 2 coordinates that a tools.jackson rename supersedes. */
@@ -1422,6 +1596,9 @@ function upsertManagedBlock(
   applyPinRequests(entries, pins);
   applyForceRequests(forceMap, forces);
   applyDmBumpRequests(dmPinMap, dmBumps);
+  alignPinnedJackson3(entries, forceMap, dmPinMap);
+  const jackson3Max = jackson3FamilyTarget(entries, forceMap, dmPinMap);
+  if (jackson3Max) before = raiseJackson3Directs(before, jackson3Max);
   freeText = applyExcludeRequests(excludeSet, entries, dmPinMap, freeText, excludes);
 
   if (entries.size === 0 && excludeSet.size === 0 && forceMap.size === 0 && dmPinMap.size === 0) {
@@ -1435,7 +1612,7 @@ function upsertManagedBlock(
   if (hasBlock) {
     return `${before}${block}${after}`;
   }
-  return `${stripTrailingNewlines(content)}\n\n${block}\n`;
+  return `${stripTrailingNewlines(before)}\n\n${block}\n`;
 }
 /**
  * Remove auto-bumper pins (constraint + force) for a package from the managed block.
@@ -3301,7 +3478,7 @@ function classifyRenames(
   const constrained: string[] = [];
 
   for (const rename of renames) {
-    const { content: next, changed } = rewriteRename(content, rename, warnings);
+    const { content: next, changed } = rewriteRename(content, rename, warnings, renames);
     content = next;
     const label = `${rename.fromPackage} -> ${rename.toPackage}`;
     if (changed) {

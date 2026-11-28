@@ -545,7 +545,9 @@ function knownRenameOption(finding: Finding): { toPackage: string; targetVersion
   const installedMajor = majorOf(finding.installedVersion);
   const cross = crossMajorFixes(finding);
 
-  if (cross.length === 0) return null;
+  // No fix on any line. The coordinate itself moved (Jackson 2.22.3 last-affected, no fixedIn).
+  // The fix loop fills the successor version from the repository when this stays empty.
+  if (cross.length === 0) return { toPackage, targetVersion: "" };
 
   const crossMajor = majorOf(cross[0]);
   if (installedMajor >= crossMajor) {
